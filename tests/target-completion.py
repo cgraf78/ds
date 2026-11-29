@@ -114,7 +114,17 @@ class CompletionTest(unittest.TestCase):
                 shell_args = ["--noprofile", "--norc", "-i"]
             else:
                 shell_args = ["-f", "-i"]
-                setup = "autoload -Uz compinit; compinit -D; " + setup
+                # Some runners add an insecure site-functions directory.
+                # Keep the audit active, but don't let it consume queued Tab
+                # test input. The deliberately insecure directory is private
+                # to this fixture through its mode-0700 parent.
+                optional = root / "optional-completions"
+                optional.mkdir()
+                optional.chmod(0o777)
+                setup = (
+                    f"fpath+=({shlex.quote(str(optional))}); "
+                    "autoload -Uz compinit && compinit -D -i && " + setup + " || exit 1"
+                )
             scripted_input = "\n".join([setup, *commands, "exit 0", ""])
             terminal = subprocess.run(
                 [
