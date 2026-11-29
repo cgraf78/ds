@@ -27,3 +27,7 @@ fi
 # Keep relative suite invocations working for callers with a directory search path.
 CDPATH=. bash tests/install-test
 CDPATH=. bash tests/ds-test
+if command -v python3 >/dev/null 2>&1; then
+  python3 tests/native-targets.py
+  python3 tests/target-completion.py
+fi

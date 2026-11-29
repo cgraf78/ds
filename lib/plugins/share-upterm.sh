@@ -2,8 +2,9 @@
 # ds share backend: upterm — share a tmux session via upterm
 #
 # Required interface:
-#   _share_start <session>   — start sharing, call _write_share_info with connection info
+#   _share_start <session> [target] — start sharing, call _write_share_info with connection info
 #   _share_stop <session>    — stop sharing, clean up
+#   _share_stop_target <session> <target> [command...] — scoped stop and optional kill under lock
 #   _share_info              — print current share connection info (or empty)
 #   _share_running           — return 0 if currently sharing
 #   _share_current_session   — print name of currently shared session
@@ -45,6 +46,9 @@ DS_UPTERM_PID_FILE="${DS_UPTERM_PID_FILE:-}"
 DS_UPTERM_PUSH="${DS_UPTERM_PUSH:-}"
 DS_UPTERM_PROXY_SESSION="${DS_UPTERM_PROXY_SESSION:-}"
 DS_UPTERM_SHARE_TTL="${DS_UPTERM_SHARE_TTL:-}"
+
+# A detached expiry retries only transient operation-lock contention.
+_UPTERM_TTL_BUSY_EXIT=75
 
 # --- State file helpers ---
 
@@ -1701,7 +1705,7 @@ _upterm_ttl_watcher_main() {
   _upterm_supervisor_write_status "$control_dir/ready" "$token" ready || return 1
   # SECONDS is integer-valued, so add one tick to avoid expiring before the TTL.
   deadline=$((SECONDS + ttl + 1))
-  while ((SECONDS < deadline)); do
+  while :; do
     if [[ -e "$control_dir/cancel" || -L "$control_dir/cancel" ]]; then
       if _upterm_read_token_state \
         "$control_dir/cancel" request request_token request &&
@@ -1712,14 +1716,20 @@ _upterm_ttl_watcher_main() {
       fi
       return 1
     fi
+    if ((SECONDS >= deadline)); then
+      if DS_UPTERM_EXPECTED_TOKEN="$token" DS_UPTERM_TTL_EXPIRY_TOKEN="$token" \
+        "$ds_bin" --unshare "$session" --share-via upterm; then
+        result=expired
+        break
+      elif (($? != _UPTERM_TTL_BUSY_EXIT)); then
+        result=stale
+        break
+      fi
+      # Retry here so the stop/reset holding the lock can still cancel us.
+      # Waiting for the lock inside the child would deadlock that cancellation.
+    fi
     sleep 0.05
   done
-  if DS_UPTERM_EXPECTED_TOKEN="$token" DS_UPTERM_TTL_EXPIRY_TOKEN="$token" \
-    "$ds_bin" --unshare "$session"; then
-    result=expired
-  else
-    result=stale
-  fi
   if [[ -e "$control_dir/cancel" || -L "$control_dir/cancel" ]]; then
     _upterm_supervisor_write_status \
       "$control_dir/done" "$token" cancelled || return 1
@@ -2315,20 +2325,60 @@ _upterm_read_pid_file() {
 }
 
 _upterm_write_session_file() {
-  local session_file="$1" token="$2" session="$3" old_umask
+  local session_file="$1" token="$2" session="$3" target="${4:-}" old_umask
   [[ "$token" =~ ^[[:xdigit:]]{32}$ && -n "$session" &&
     "$session" != *$'\n'* ]] || return 1
+  [[ -z "$target" ]] || _tmux_valid_identity "$target" || return 1
   old_umask=$(umask)
   umask 077
   if ! (
     set -o noclobber
-    printf 'version=1\ntoken=%s\nsession=%s\n' \
-      "$token" "$session" >"$session_file"
+    if [[ -n "$target" ]]; then
+      printf 'version=2\ntoken=%s\nsession=%s\ntarget=%s\n' \
+        "$token" "$session" "$target"
+    else
+      printf 'version=1\ntoken=%s\nsession=%s\n' "$token" "$session"
+    fi >"$session_file"
   ) 2>/dev/null || ! chmod 600 "$session_file"; then
     umask "$old_umask"
     return 1
   fi
   umask "$old_umask"
+}
+
+# Legacy records retain the name used for explicit stop/TTL cleanup but do
+# not prove which tmux session or server originally owned the share.
+_upterm_read_session_file() {
+  local session_file="$1" token_var="$2" name_var="${3:-}" target_var="${4:-}" key value
+  local version="" _uprs_token="" _uprs_name="" _uprs_target=""
+  [[ -f "$session_file" && ! -L "$session_file" ]] || return 1
+  while IFS='=' read -r key value || [[ -n "$key$value" ]]; do
+    case "$key" in
+      version)
+        [[ -z "$version" && ("$value" == 1 || "$value" == 2) ]] || return 1
+        version="$value"
+        ;;
+      token)
+        [[ -z "$_uprs_token" && "$value" =~ ^[[:xdigit:]]{32}$ ]] || return 1
+        _uprs_token="$value"
+        ;;
+      session)
+        [[ -z "$_uprs_name" && -n "$value" ]] || return 1
+        _uprs_name="$value"
+        ;;
+      target)
+        [[ -z "$_uprs_target" ]] && _tmux_valid_identity "$value" || return 1
+        _uprs_target="$value"
+        ;;
+      *) return 1 ;;
+    esac
+  done <"$session_file" || return 1
+  [[ -n "$_uprs_token" && -n "$_uprs_name" &&
+    (("$version" == 1 && -z "$_uprs_target") ||
+    ("$version" == 2 && -n "$_uprs_target")) ]] || return 1
+  printf -v "$token_var" '%s' "$_uprs_token"
+  [[ -z "$name_var" ]] || printf -v "$name_var" '%s' "$_uprs_name"
+  [[ -z "$target_var" ]] || printf -v "$target_var" '%s' "$_uprs_target"
 }
 
 _upterm_read_token_state() {
@@ -2376,9 +2426,11 @@ _upterm_read_log_token() {
 
 _upterm_cleanup_lifecycle_files() {
   local token="$1" pid_file pid="" identity="" pid_token=""
-  local state_token="" state_file state_field
+  local state_token="" session_file admin_file state_file
   local -a files
   pid_file=$(_upterm_pid_file)
+  session_file=$(_upterm_session_file)
+  admin_file=$(_upterm_admin_file)
   [[ "$token" =~ ^[[:xdigit:]]{32}$ ]] || return 1
   if [[ -e "$pid_file" || -L "$pid_file" ]]; then
     if ! _upterm_read_pid_file "$pid_file" pid identity pid_token ||
@@ -2387,19 +2439,14 @@ _upterm_cleanup_lifecycle_files() {
       return 1
     fi
   fi
-  for state_file in "$(_upterm_session_file)" "$(_upterm_admin_file)"; do
+  for state_file in "$session_file" "$admin_file"; do
     [[ -e "$state_file" || -L "$state_file" ]] || continue
-    if [[ "$state_file" == "$(_upterm_session_file)" ]]; then
-      state_field="session"
-    else
-      state_field="admin"
-    fi
-    if ! _upterm_read_token_state \
-      "$state_file" "$state_field" state_token "" ||
-      [[ "$state_token" != "$token" ]]; then
-      echo "ds: refusing to remove Upterm state owned by another lifecycle" >&2
-      return 1
-    fi
+    case "$state_file" in
+      "$session_file") _upterm_read_session_file "$state_file" state_token ;;
+      *) _upterm_read_token_state "$state_file" admin state_token "" ;;
+    esac && [[ "$state_token" == "$token" ]] && continue
+    echo "ds: refusing to remove Upterm state owned by another lifecycle" >&2
+    return 1
   done
   state_file=$(_upterm_log_file)
   if [[ -e "$state_file" || -L "$state_file" ]]; then
@@ -2409,8 +2456,7 @@ _upterm_cleanup_lifecycle_files() {
       return 1
     fi
   fi
-  files=("$pid_file" "$(_upterm_admin_file)" "$(_upterm_session_file)"
-  "$(_upterm_log_file)")
+  files=("$pid_file" "$admin_file" "$session_file" "$state_file")
   [[ -z "${DS_SHARE_INFO_FILE:-}" ]] || files+=("$DS_SHARE_INFO_FILE")
   if ! rm -f "${files[@]}"; then
     echo "ds: failed to remove exact Upterm lifecycle state" >&2
@@ -2690,37 +2736,69 @@ _share_running() {
   return "$running_status"
 }
 
+# Report unreadable ownership separately only after a session record matches.
+# Scoped callers must leave unrelated or legacy records alone, even when the
+# global Upterm owner state needs repair.
+_upterm_current_share() {
+  local token_var="$1" name_var="$2" target_var="$3" wanted_target="${4:-}" owner_file
+  local _upcs_token="" _upcs_name="" _upcs_target=""
+  _upterm_read_session_file "$(_upterm_session_file)" \
+    _upcs_token _upcs_name _upcs_target || return 1
+  [[ -z "$wanted_target" || "$_upcs_target" == "$wanted_target" ]] || return 1
+  owner_file=$(_upterm_known_hosts_owner_file)
+  [[ -e "$owner_file" || -L "$owner_file" ]] || return 1
+  _upterm_read_snapshot_owner "$owner_file" || return 2
+  [[ "$_upcs_token" == "$_UPTERM_SNAPSHOT_TOKEN" ]] || return 1
+  [[ -z "$token_var" ]] || printf -v "$token_var" '%s' "$_upcs_token"
+  printf -v "$name_var" '%s' "$_upcs_name"
+  [[ -z "$target_var" ]] || printf -v "$target_var" '%s' "$_upcs_target"
+}
+
 _share_current_session() {
-  local f session_token="" session=""
-  f=$(_upterm_session_file)
-  _upterm_read_snapshot_owner "$(_upterm_known_hosts_owner_file)" || return 1
-  _upterm_read_token_state "$f" session session_token session || return 1
-  [[ "$session_token" == "$_UPTERM_SNAPSHOT_TOKEN" ]] || return 1
+  local session=""
+  _upterm_current_share "" session "" || return 1
   printf '%s\n' "$session"
+}
+
+_share_current_record() {
+  local name="" target=""
+  _upterm_current_share "" name target || return 1
+  printf '%s\t%s\n' "$target" "$name"
 }
 
 _share_info() {
   _show_share_info
 }
 
+_upterm_validate_tmux_target() {
+  local target="$1" current
+  if ! _tmux_valid_identity "$target" ||
+    ! current=$(_tmux_session_identity "${target##*:}") || [[ "$current" != "$target" ]]; then
+    echo "ds: tmux target changed before Upterm could start" >&2
+    return 1
+  fi
+}
+
 _upterm_share_start_locked() {
-  local session="$1"
+  local session="$1" target="${2:-}"
   local running_status
 
+  [[ -z "$target" ]] || _upterm_validate_tmux_target "$target" || return 1
   if _upterm_share_running_locked; then
     running_status=0
   else
     running_status=$?
   fi
   if ((running_status == 0)); then
-    local current_session
-    current_session=$(_share_current_session)
-    if [[ "$current_session" == "$session" ]]; then
+    local current_token="" current_session="" current_target=""
+    if _upterm_current_share current_token current_session current_target &&
+      { [[ -n "$target" && "$current_target" == "$target" ]] ||
+        [[ -z "$target$current_target" && "$current_session" == "$session" ]]; }; then
       # Reset the TTL timer if configured.
       local ttl="${DS_UPTERM_SHARE_TTL:-3600}"
       if [[ "$ttl" =~ ^[0-9]+$ && "$ttl" -gt 0 ]]; then
         if ! _upterm_start_ttl_watcher \
-          "$ttl" "$session" "$_UPTERM_SNAPSHOT_TOKEN"; then
+          "$ttl" "$current_session" "$current_token"; then
           echo "ds: failed to reset the exact Upterm TTL watcher" >&2
           return 1
         fi
@@ -2835,6 +2913,14 @@ _upterm_share_start_locked() {
   [[ -n "${DS_UPTERM_GITHUB_USER:-}" ]] && host_args+=(--github-user "$DS_UPTERM_GITHUB_USER")
   [[ -n "${DS_UPTERM_AUTHORIZED_KEYS:-}" ]] && host_args+=(--authorized-keys "$DS_UPTERM_AUTHORIZED_KEYS")
 
+  # Trust setup and prompts can take time. Recheck before publishing launch
+  # state so a stale selection does not leave a gated supervisor to recover.
+  if [[ -n "$target" ]] && ! _upterm_validate_tmux_target "$target"; then
+    _upterm_close_fd "$known_hosts_fd"
+    _upterm_cleanup_known_hosts_snapshot "$known_hosts_token" "$known_hosts_snapshot" || true
+    return 1
+  fi
+
   local pid_file admin_file log_file session_file
   pid_file=$(_upterm_pid_file)
   admin_file=$(_upterm_admin_file)
@@ -2862,7 +2948,7 @@ _upterm_share_start_locked() {
   ) 2>/dev/null ||
     ! chmod 600 "$log_file" ||
     ! _upterm_write_session_file \
-      "$session_file" "$known_hosts_token" "$session"; then
+      "$session_file" "$known_hosts_token" "$session" "$target"; then
     umask "$old_umask"
     echo "ds: failed to create private Upterm state" >&2
     _upterm_close_fd "$known_hosts_fd"
@@ -3066,6 +3152,12 @@ _share_start() {
 _upterm_share_stop_locked() {
   local session="$1"
   _share_load_config
+  local recorded_session=""
+  # The pushed filename belongs to the lifecycle's original name, which
+  # may differ from the name passed after a tmux rename.
+  if _upterm_current_share "" recorded_session ""; then
+    session="$recorded_session"
+  fi
   local pid_file cleanup_status=0 owner_file stop_pid="" stop_identity=""
   local stop_phase="" stop_token="" stop_snapshot=""
   local expected_token="${DS_UPTERM_EXPECTED_TOKEN:-}"
@@ -3143,7 +3235,21 @@ _upterm_share_stop_locked() {
   return "$cleanup_status"
 }
 
-_share_stop() {
+_upterm_stop_target_locked() {
+  local target="$1" recorded_token="" recorded_name=""
+  shift
+  if _upterm_current_share recorded_token recorded_name "" "$target"; then
+    # Preserve the original share name for the pushed state filename, even
+    # when the live tmux session has since been renamed.
+    DS_UPTERM_EXPECTED_TOKEN="$recorded_token" _upterm_share_stop_locked "$recorded_name" || return
+  elif (($? == 2)); then
+    echo "ds: cannot verify ownership of the matching Upterm share; state retained" >&2
+    return 1
+  fi
+  [[ $# -eq 0 ]] || "$@"
+}
+
+_upterm_run_stop() {
   local operation_token="" stop_status acquire_status
   if _upterm_acquire_operation_lock operation_token; then
     acquire_status=0
@@ -3151,15 +3257,31 @@ _share_stop() {
     acquire_status=$?
   fi
   if ((acquire_status != 0)); then
-    ((acquire_status == 2)) &&
+    if ((acquire_status == 2)); then
+      if [[ -n "${DS_UPTERM_TTL_EXPIRY_TOKEN:-}" &&
+        "$DS_UPTERM_TTL_EXPIRY_TOKEN" == "${DS_UPTERM_EXPECTED_TOKEN:-}" ]]; then
+        return "$_UPTERM_TTL_BUSY_EXIT"
+      fi
       echo "ds: another Upterm start is still in progress; state retained" >&2
+    fi
     return 1
   fi
-  if _upterm_share_stop_locked "$@"; then
+  if "$@"; then
     stop_status=0
   else
     stop_status=$?
   fi
   _upterm_release_operation_lock "$operation_token" || return 1
   return "$stop_status"
+}
+
+_share_stop() {
+  _upterm_run_stop _upterm_share_stop_locked "$@"
+}
+
+_share_stop_target() {
+  local target="${2:-}"
+  _tmux_valid_identity "$target" || return 1
+  shift 2
+  _upterm_run_stop _upterm_stop_target_locked "$target" "$@"
 }

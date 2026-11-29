@@ -1,0 +1,282 @@
+"""Exercise ds against disposable tmux servers, including command-boundary races."""
+
+import os
+import pathlib
+import pty
+import select
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+DS = pathlib.Path(__file__).resolve().parents[1] / "bin" / "ds"
+TMUX = shutil.which("tmux")
+
+
+@unittest.skipUnless(TMUX, "tmux is unavailable")
+class NativeTargets(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="ds-native-", dir="/tmp")
+        self.addCleanup(self.tmp.cleanup)
+        root = pathlib.Path(self.tmp.name)
+        for folder in ("home", "config", "state", "runtime", "data", "cache", "bin", "plugins"):
+            (root / folder).mkdir()
+        self.socket = root / "sock"
+        self.env = {
+            "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+            "HOME": str(root / "home"),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_STATE_HOME": str(root / "state"),
+            "XDG_RUNTIME_DIR": str(root / "runtime"),
+            "XDG_DATA_HOME": str(root / "data"),
+            "XDG_CACHE_HOME": str(root / "cache"),
+            "DS_LIB_DIR": str(root / "plugins"),
+            "DS_SHELL_NAME": "bash",
+            "SHELL": shutil.which("bash"),
+            "TERM": "xterm",
+            "LANG": "C",
+            "PROBE_TMUX": TMUX,
+            "PROBE_SOCKET": str(self.socket),
+        }
+        self.addCleanup(self.tmux, "kill-server", check=False)
+        shim = root / "bin" / "tmux"
+        shim.write_text(
+            """#!/bin/sh
+real_tmux() { "$PROBE_TMUX" -S "$PROBE_SOCKET" -f /dev/null "$@"; }
+if [ "${PROBE_RACE:-}" = create ] && [ "$1" = new-session ]; then
+  real_tmux new-session -d -s "$4" -n native 'exec cat' || exit
+fi
+if [ "${PROBE_RACE:-}" = restart ] || [ "${PROBE_RACE:-}" = setup-restart ]; then
+  case "$PROBE_RACE: $* " in
+    restart:*'kill-session -t '*|setup-restart:*'set-environment '*)
+      real_tmux kill-server || exit
+      real_tmux new-session -d -s replacement 'exec cat' || exit
+      ;;
+  esac
+fi
+real_tmux "$@"
+"""
+        )
+        shim.chmod(0o700)
+
+    def run_command(self, args, check=True, **env):
+        result = subprocess.run(
+            args,
+            env={**self.env, **env},
+            capture_output=True,
+            encoding="utf-8",
+            timeout=12,
+            check=False,
+        )
+        if check:
+            self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))
+        return result
+
+    def tmux(self, *args, check=True):
+        """Never send a fixture command to the user's default server."""
+        return self.run_command([TMUX, "-u", "-S", self.socket, "-f", "/dev/null", *args], check)
+
+    def ds(self, *args, check=True, **env):
+        return self.run_command([DS, *args], check, **env)
+
+    def create(self, name):
+        return self.tmux(
+            "new-session", "-d", "-P", "-F", "#{session_id}", "-s", name, "exec cat"
+        ).stdout.strip()
+
+    def sessions(self):
+        return self.tmux("list-sessions", "-F", "#{session_name}", check=False).stdout.splitlines()
+
+    def stub(self, name, script):
+        command = pathlib.Path(self.tmp.name) / "bin" / name
+        command.write_text(f"#!/bin/sh\n{script}\n")
+        command.chmod(0o700)
+
+    def test_list_includes_native_and_managed_under_c_locale(self):
+        self.create("  résumé  ")
+        self.ds("made-by-ds", "--no-attach")
+        self.assertIn("  résumé  : 1 windows", self.ds("-l").stdout)
+        self.assertIn("made-by-ds: 1 windows", self.ds("-l").stdout)
+
+    def test_shared_annotation_follows_identity_after_rename(self):
+        target = self.create("original")
+        identity = self.tmux(
+            "display-message", "-p", "-t", target, "#{pid}:#{start_time}:#{session_id}"
+        ).stdout.strip()
+        self.tmux("rename-session", "-t", target, "renamed")
+        self.create("original")
+        plugin = pathlib.Path(self.env["DS_LIB_DIR"]) / "share-fixture.sh"
+        plugin.write_text(
+            """_share_running() { return 0; }
+_share_current_session() { printf '%s\n' original; }
+_share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
+"""
+        )
+        result = self.ds("-l", PROBE_SHARE_IDENTITY=identity)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["original: 1 windows (detached)", "renamed: 1 windows (detached) [shared]"],
+        )
+
+    def test_remote_et_keeps_a_literal_name_in_one_argument(self):
+        plugins = pathlib.Path(self.env["DS_LIB_DIR"])
+        shutil.copyfile(DS.parents[1] / "lib/plugins/connect-et.sh", plugins / "connect-et.sh")
+        argv = pathlib.Path(self.tmp.name) / "handoff"
+        self.stub("ssh", 'cat > "$PROBE_HANDOFF"')
+        self.stub("et", 'printf "%s\\n" "$@"')
+        result = self.ds(
+            "-k", "--target", "@work space", "@fixture", "-c", "et", PROBE_HANDOFF=str(argv)
+        )
+        self.assertEqual(argv.read_text().splitlines(), ["-k", "--target", "@work space"])
+        self.assertEqual(result.stdout.strip(), "fixture")
+
+    def test_literal_kill_does_not_interpret_name_as_an_id(self):
+        self.assertEqual(self.create("ordinary"), "$0")
+        self.create("$0")
+        self.ds("-k", "--target", "$0")
+        self.assertEqual(self.sessions(), ["ordinary"])
+
+    def test_literal_kill_is_case_sensitive_with_inherited_bash_options(self):
+        self.create("Case")
+        self.create("case")
+        self.ds("-k", "--target", "case", BASHOPTS="nocasematch")
+        self.assertEqual(self.sessions(), ["Case"])
+
+    def test_literal_target_distinguishes_empty_from_missing(self):
+        self.create("")
+        self.create("ordinary")
+        self.ds("-k", "--target", "")
+        self.assertEqual(self.sessions(), ["ordinary"])
+
+    def test_literal_missing_does_not_create_or_fall_back(self):
+        self.create("kept")
+        result = self.ds("--target", "@missing", "--no-attach", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no session '@missing'", result.stderr)
+        self.assertEqual(self.sessions(), ["kept"])
+
+    def test_literal_attach_reaches_the_session_in_a_pty(self):
+        target = self.create("-h")
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        try:
+            child = subprocess.Popen(
+                [DS, "--target", "-h"],
+                env=self.env,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                start_new_session=True,
+            )
+        finally:
+            os.close(slave)
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                clients = self.tmux("list-clients", "-F", "#{session_id}").stdout.splitlines()
+                if target in clients:
+                    break
+                if child.poll() is not None:
+                    data = os.read(master, 4096) if select.select([master], [], [], 0.1)[0] else b""
+                    self.fail(f"ds exited before attaching: {data!r}")
+                time.sleep(0.025)
+            else:
+                self.fail(f"selected session did not acquire a client: {clients!r}")
+            self.tmux("detach-client", "-s", target)
+            self.assertEqual(child.wait(timeout=3), 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=3)
+
+    def test_native_attach_does_not_install_options_or_hooks(self):
+        target = self.create("native")
+        self.tmux("set-option", "-g", "pane-border-format", "#H #P")
+        self.ds("native", "--no-attach")
+        self.assertEqual(self.tmux("show-options", "-qv", "-t", target, "status-left").stdout, "")
+        self.assertEqual(self.tmux("show-options", "-qv", "-t", target, "@ds_managed").stdout, "")
+        self.assertNotIn("after-new-window", self.tmux("show-hooks", "-t", target).stdout)
+
+    def test_concurrent_native_creator_does_not_get_profile(self):
+        config = pathlib.Path(self.env["XDG_CONFIG_HOME"]) / "ds"
+        config.mkdir()
+        (config / "profile-race.sh").write_text(
+            '_profile_race() { tmux rename-window -t "$1:" profiled; }\n'
+        )
+        self.ds("race", "--no-attach", PROBE_RACE="create")
+        self.assertEqual(
+            self.tmux("list-windows", "-t", "race", "-F", "#{window_name}").stdout, "native\n"
+        )
+        self.assertEqual(self.tmux("show-options", "-qv", "-t", "race", "@ds_managed").stdout, "")
+
+    def test_kill_rejects_recycled_id_on_a_restarted_server(self):
+        self.create("original")
+        result = self.ds("-k", "original", PROBE_RACE="restart", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("killed original", result.stdout)
+        self.assertEqual(self.sessions(), ["replacement"])
+
+    def test_killall_requires_a_session_local_marker(self):
+        self.create("plain")
+        self.create("legacy")
+        self.ds("managed", "--no-attach")
+        self.tmux("set-environment", "-t", "legacy", "DS_MANAGED", "1")
+        self.tmux("set-option", "-g", "@ds_managed", "1")
+        self.ds("--killall")
+        self.assertEqual(self.sessions(), ["plain"])
+
+    def test_reconciliation_cannot_mark_a_restarted_server(self):
+        target = self.create("ordinary")
+        self.tmux("set-environment", "-t", target, "DS_MANAGED", "1")
+        result = self.ds(
+            "--target", "ordinary", "--no-attach", PROBE_RACE="setup-restart", check=False
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.sessions(), ["replacement"])
+        self.assertEqual(self.tmux("show-options", "-qv", "-t", target, "@ds_managed").stdout, "")
+        self.assertNotEqual(
+            self.tmux("show-environment", "-t", target, "DS_MANAGED", check=False).returncode, 0
+        )
+
+    def test_resurrect_does_not_save_an_inherited_owner(self):
+        self.create("native")
+        self.tmux("set-option", "-g", "@ds_managed", "1")
+        self.tmux("set-option", "-g", "@ds_shell", "bash")
+        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        snapshot.touch()
+        self.ds("resurrect", "save", snapshot, LANG="C.UTF-8")
+        self.assertEqual(snapshot.read_text(), "")
+
+    def test_resurrect_targets_the_id_of_a_literal_name(self):
+        ordinary = self.create("ordinary")
+        literal = self.create(ordinary)
+        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        snapshot.write_text(f"ds-v1\t{ordinary}\tbash\n")
+        self.ds("resurrect", "restore", snapshot, LANG="C.UTF-8")
+        self.assertEqual(self.tmux("show-options", "-qv", "-t", ordinary, "@ds_managed").stdout, "")
+        self.assertEqual(
+            self.tmux("show-options", "-qv", "-t", literal, "@ds_managed").stdout, "1\n"
+        )
+
+    def test_resurrect_does_not_finish_a_replacement_servers_restore(self):
+        target = self.create("ordinary")
+        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        snapshot.write_text("ds-v1\tordinary\tbash\n")
+        result = self.ds("resurrect", "restore", snapshot, PROBE_RACE="setup-restart", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.sessions(), ["replacement"])
+        self.assertEqual(self.tmux("show-options", "-qv", "-t", target, "@ds_managed").stdout, "")
+        self.assertEqual(self.tmux("show-options", "-gqv", "@ds_resurrect_restored_at").stdout, "")
+
+    def test_custom_profile_still_receives_one_positional_name(self):
+        config = pathlib.Path(self.env["XDG_CONFIG_HOME"]) / "ds"
+        config.mkdir()
+        (config / "profile-legacy.sh").write_text(
+            '_profile_legacy() { [ "$#" -eq 1 ] && printf "%s\\n" "$1"; }\n'
+        )
+        self.assertEqual(self.ds("legacy", "--no-attach").stdout, "legacy\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

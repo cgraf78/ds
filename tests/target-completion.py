@@ -1,0 +1,350 @@
+"""Exercise the emitted completion in fresh Bash and Zsh terminals."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections.abc import Sequence
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+SESSIONS = [
+    "alpha-native",
+    "ambiguous space",
+    "managed-name",
+    "legacy-name",
+    "space name",
+    "colon:target",
+    "equal=name",
+    "@host-shaped",
+    "--option-shaped",
+    "init",
+    "resurrect",
+    "glob*[x]",
+    "quotes'double\"",
+    "back\\slash",
+    "command$(printf BAD)",
+    "backtick`printf BAD`",
+    "variable$DS_COMPLETION_SENTINEL",
+    "bang!history",
+    "=leading-equals",
+    "~tilde",
+    "forest 🌲",
+]
+
+MOCK_PROGRAM = """\
+import json
+import sys
+from pathlib import Path
+
+program = Path(sys.argv[0]).name
+root = Path(__file__).parent
+args = sys.argv[1:]
+if program == "ds":
+    with (root / "argv.jsonl").open("a") as log:
+        print(json.dumps(args), file=log)
+else:
+    if args == ["-u", "list-sessions", "-F", "#{session_name}"]:
+        print(*(json.loads((root / "sessions.json").read_text())), sep="\\n")
+    elif args == ["-u", "list-sessions", "-F", "#{session_name}\\t#{@ds_managed}"]:
+        print("alpha-native\\t", "managed-name\\t1", "legacy-name\\t", sep="\\n")
+    elif args == ["show-environment", "-t", "=legacy-name", "DS_MANAGED"]:
+        print("DS_MANAGED=1")
+    else:
+        sys.exit(1)
+"""
+
+
+class CompletionTest(unittest.TestCase):
+    """Tab must produce a literal argv value in the shell that runs `ds`."""
+
+    def complete(
+        self, shell: str, commands: list[str], sessions: Sequence[str] = SESSIONS
+    ) -> list[list[str]]:
+        """Run actual Tab inputs against `ds init`, mocking tmux and recording ds argv."""
+        executable = shutil.which(shell)
+        if executable is None:
+            self.skipTest(f"{shell} is not installed")
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is needed to emit ds init")
+        with tempfile.TemporaryDirectory(prefix="ds-target-completion-") as temporary:
+            root = Path(temporary)
+            env = {
+                "PATH": os.pathsep.join((temporary, str(Path(sys.executable).parent), os.defpath)),
+                "HOME": temporary,
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "XDG_STATE_HOME": str(root / "state"),
+                "XDG_CACHE_HOME": str(root / "cache"),
+                "XDG_DATA_HOME": str(root / "data"),
+                "HISTFILE": str(root / "history"),
+                "INPUTRC": os.devnull,
+                "ZDOTDIR": temporary,
+                "TERM": "xterm",
+                "PS1": "completion-test$ ",
+                "DS_COMPLETION_SENTINEL": "WRONG",
+            }
+            (root / "sessions.json").write_text(json.dumps(sessions))
+            config = root / "config" / "ds"
+            config.mkdir(parents=True)
+            (config / "profile.conf").write_text("dataprofile window echo\n")
+            (config / "profile-scriptprofile.sh").touch()
+            (config / "connect.conf").write_text("hostsample ssh hostname.example\n")
+            for name in ("tmux", "ds"):
+                program = root / name
+                program.write_text("#!/usr/bin/env python3\n" + MOCK_PROGRAM)
+                program.chmod(0o755)
+            snippet = root / "init"
+            with snippet.open("w") as output:
+                subprocess.run(
+                    [bash, str(TESTS.parent / "bin" / "ds"), "init", shell],
+                    env=env,
+                    cwd=root,
+                    stdout=output,
+                    check=True,
+                )
+            setup = f"source {shlex.quote(str(snippet))}"
+            if shell == "bash":
+                shell_args = ["--noprofile", "--norc", "-i"]
+            else:
+                shell_args = ["-f", "-i"]
+                setup = "autoload -Uz compinit; compinit -D; " + setup
+            scripted_input = "\n".join([setup, *commands, "exit 0", ""])
+            terminal = subprocess.run(
+                [
+                    sys.executable,
+                    str(TESTS / "pty-login.py"),
+                    "--timeout",
+                    "5",
+                    scripted_input,
+                    "--",
+                    executable,
+                    *shell_args,
+                ],
+                env=env,
+                cwd=root,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(terminal.returncode, 0, terminal.stdout + terminal.stderr)
+            log = root / "argv.jsonl"
+            self.assertTrue(log.exists(), terminal.stdout)
+            return [json.loads(line) for line in log.read_text().splitlines()]
+
+    def test_bare_uses_only_parser_safe_names(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds alpha\t",
+                            "ds ambiguous\t",
+                            "ds -k alpha\t",
+                            "ds -k ambiguous\t",
+                        ],
+                    ),
+                    [["alpha-native"], ["ambiguous"], ["-k", "alpha-native"], ["-k", "ambiguous"]],
+                )
+
+    def test_target_option_for_attach_and_kill(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds --tar\t",
+                            "ds -k --tar\t",
+                            "ds --share --tar\t",
+                            "ds --share --target alpha\t",
+                        ],
+                    ),
+                    [
+                        ["--target"],
+                        ["-k", "--target"],
+                        ["--share", "--tar"],
+                        ["--share", "--target", "alpha"],
+                    ],
+                )
+
+    def test_preserves_profile_and_host_completion(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(shell, ["ds datapro\t", "ds scriptpro\t", "ds @hostsam\t"]),
+                    [["dataprofile"], ["scriptprofile"], ["@hostsample"]],
+                )
+
+    def test_explicit_remote_host_does_not_offer_local_sessions(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds @remote alpha\t",
+                            "ds @remote -k alpha\t",
+                            "ds '@remote' --target spac\t",
+                            "ds @remote --target spac\t",
+                            "ds @remote --tar\t",
+                        ],
+                    ),
+                    [
+                        ["@remote", "alpha"],
+                        ["@remote", "-k", "alpha"],
+                        ["@remote", "--target", "spac"],
+                        ["@remote", "--target", "spac"],
+                        ["@remote", "--target"],
+                    ],
+                )
+
+    def test_only_real_hosts_disable_local_sessions(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds @ --target spac\t",
+                            "ds -c @value --target spac\t",
+                            "ds '--target' spac\t",
+                            "ds --target @host\t",
+                            "ds --target --list @hostsam\t",
+                        ],
+                    ),
+                    [
+                        ["@", "--target", "space name"],
+                        ["-c", "@value", "--target", "space name"],
+                        ["--target", "space name"],
+                        ["--target", "@host-shaped"],
+                        ["--target", "--list", "@hostsample"],
+                    ],
+                )
+
+    def test_bash_leaves_a_partially_edited_literal_target_unchanged(self) -> None:
+        # Ctrl-B moves left without changing the text after the cursor.
+        self.assertEqual(
+            self.complete(
+                "bash",
+                [
+                    "ds -k --target alpha\x02\t",
+                    'ds -k --target "space n"' + "\x02" * 3 + "\t",
+                    "ds --target café -k" + "\x02" * 3 + "\t",
+                ],
+                ["alpha-native", "space name", "caféteria"],
+            ),
+            [
+                ["-k", "--target", "alpha"],
+                ["-k", "--target", "space n"],
+                ["--target", "caféteria", "-k"],
+            ],
+        )
+
+    def test_share_still_offers_only_managed_safe_names(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell, ["ds --share mana\t", "ds --unshare lega\t", "ds --share alpha\t"]
+                    ),
+                    [
+                        ["--share", "managed-name"],
+                        ["--unshare", "legacy-name"],
+                        ["--share", "alpha"],
+                    ],
+                )
+
+    def test_target_preserves_opaque_names(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                commands = [
+                    "ds --target spac\t",
+                    "ds --target colon\t",
+                    "ds --target equal\t",
+                    "ds --target @host\t",
+                    "ds -k --target --opt\t",
+                    "ds --target ini\t",
+                    "ds --target resurre\t",
+                    "ds --target glob\t",
+                    "ds --target quotes\t",
+                    "ds --target back\\\\s\t",
+                    "ds --target comm\t",
+                    "ds --target backtick\t",
+                    "ds --target variable\t",
+                    "ds --target ban\t",
+                    "ds --target \\=lea\t",
+                    "ds --target \\~til\t",
+                    "ds --target forest\t",
+                ]
+                self.assertEqual(
+                    self.complete(shell, commands),
+                    [
+                        ["--target", "space name"],
+                        ["--target", "colon:target"],
+                        ["--target", "equal=name"],
+                        ["--target", "@host-shaped"],
+                        ["-k", "--target", "--option-shaped"],
+                        ["--target", "init"],
+                        ["--target", "resurrect"],
+                        ["--target", "glob*[x]"],
+                        ["--target", "quotes'double\""],
+                        ["--target", "back\\slash"],
+                        ["--target", "command$(printf BAD)"],
+                        ["--target", "backtick`printf BAD`"],
+                        ["--target", "variable$DS_COMPLETION_SENTINEL"],
+                        ["--target", "bang!history"],
+                        ["--target", "=leading-equals"],
+                        ["--target", "~tilde"],
+                        ["--target", "forest 🌲"],
+                    ],
+                )
+
+    def test_empty_prefix_quotes_shell_expansion_characters(self) -> None:
+        for shell in ("bash", "zsh"):
+            for name in ("=leading-equals", "~tilde", " with surrounding space "):
+                with self.subTest(shell=shell, name=name):
+                    self.assertEqual(
+                        self.complete(shell, ["ds --target \t"], [name]),
+                        [["--target", name]],
+                    )
+
+    def test_target_completes_after_word_breaks_or_open_quote(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds --target colon:ta\t",
+                            "ds --target equal=na\t",
+                            "ds --target space\\ n\t",
+                            "ds --target 'space n\t",
+                            "ds --target 'quotes\t",
+                            'ds --target "comm\t',
+                            'ds --target "ban\t',
+                        ],
+                    ),
+                    [
+                        ["--target", "colon:target"],
+                        ["--target", "equal=name"],
+                        ["--target", "space name"],
+                        ["--target", "space name"],
+                        ["--target", "quotes'double\""],
+                        ["--target", "command$(printf BAD)"],
+                        ["--target", "bang!history"],
+                    ],
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
