@@ -37,10 +37,12 @@ State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
 ## Invariants
 
 - `DS_SOURCED=1` loads `bin/ds` functions without arg parsing (tests).
-- Tmux session names use an `=` prefix for exact matching
-  (`tmux has-session -t "=$session"`).
-- `@ds_managed` (session option; `DS_MANAGED` env as legacy fallback)
-  marks sessions created by ds.
+- Resolve literal names from a UTF-8 tmux inventory, then target the session
+  ID on that server instance. A name such as `$0` is not safe even with tmux's
+  `=` target prefix.
+- Local `@ds_managed` (session option; `DS_MANAGED` env as legacy fallback)
+  marks sessions created by ds; an inherited global marker does not authorize
+  bulk kill.
 - `bin/ds` reads tmux-tools' `@tmux-tools-resurrect-auto-restore` to
   wait out a restore; that option name is a cross-repo contract.
 - `support/install-checkout.sh` must stay Bash 3.2-safe: it runs under

@@ -66,8 +66,85 @@ TMUX_LOG="$MOCK_BIN/tmux.log"
 cat >"$MOCK_BIN/tmux" <<'MOCK'
 #!/usr/bin/env bash
 # Mock tmux that logs calls and simulates responses
-echo "tmux $*" >> "${TMUX_LOG:-/dev/null}"
 args=("$@")
+if [[ "${args[0]:-}" == -u ]]; then
+    args=("${args[@]:1}")
+fi
+mock_identity_prefix="12:${MOCK_TMUX_START_TIME:-1234567890}"
+
+if [[ "${args[0]:-}" == if-shell && "${args[2]:-}" != -t ]]; then
+    [[ "${args[2]:-}" == "#{==:#{pid}:#{start_time},$mock_identity_prefix}" ]] || exit 1
+elif [[ "${args[0]:-}" == if-shell ]]; then
+    guarded="${args[5]:-}"
+    case "${guarded%% *}" in
+        set-environment|set-option|set-hook|set-window-option|rename-window|split-window|new-window|select-window|send-keys)
+            [[ "${args[4]}" == "#{==:#{pid}:#{start_time}:#{session_id},$mock_identity_prefix:${args[3]}}" ]] || exit 1
+            # Setup assertions inspect effective argv. Check the mock guard,
+            # then decode only literal argv words in the synthetic command.
+            # Attach and kill keep their raw guard in the command log.
+            word_re="[a-zA-Z0-9_@.:+-]+|'[^']*'(\\\\''[^']*')*"
+            command_re="^($word_re)( ($word_re))*$"
+            [[ "$guarded" =~ $command_re ]] || exit 1
+            eval "set -- $guarded"
+            exec "$0" "$@"
+            ;;
+    esac
+fi
+echo "tmux $*" >> "${TMUX_LOG:-/dev/null}"
+
+mock_inventory() {
+    local name id marker n=1
+    if [[ -n "${MOCK_TMUX_SESSION_ROWS+x}" ]]; then
+        printf '%s\n' "$MOCK_TMUX_SESSION_ROWS"
+        return
+    fi
+    marker="${MOCK_DS_STATUS_LABELS_MARKER:-}"
+    if [[ -n "${MOCK_DS_STATUS_LABELS_STATE_FILE:-}" &&
+        -f "$MOCK_DS_STATUS_LABELS_STATE_FILE" ]]; then
+        marker=$(<"$MOCK_DS_STATUS_LABELS_STATE_FILE")
+    fi
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        id="${MOCK_TMUX_SESSION_ID:-\$$n}"
+        printf '%s\t%s\t%s\n' "$name" "$id" "$marker"
+        n=$((n + 1))
+    done < <(
+        if [[ -n "${MOCK_TMUX_LS:-}" ]]; then
+            printf '%s\n' "$MOCK_TMUX_LS"
+        else
+            for name in ${MOCK_SESSIONS:-}; do
+                printf '%s\n' "$name"
+            done
+        fi
+        if [[ -n "${MOCK_TMUX_RACE_WINNER_FILE:-}" && -f "$MOCK_TMUX_RACE_WINNER_FILE" ]]; then
+            cat "$MOCK_TMUX_RACE_WINNER_FILE"
+        fi
+    )
+}
+
+mock_name() {
+    if [[ "$1" == \$* ]]; then
+        local name id marker
+        while IFS=$'\t' read -r name id marker; do
+            if [[ "$id" == "$1" ]]; then
+                printf '%s\n' "$name"
+                return
+            fi
+        done < <(mock_inventory)
+    fi
+    printf '%s\n' "${1#=}"
+}
+
+mock_inventory_rows() {
+    local name id marker fresh
+    while IFS=$'\t' read -r name id marker; do
+        [[ -n "$name" ]] || continue
+        fresh=0
+        [[ "$marker" == "1:$id" ]] && fresh=1
+        printf '%s:%s\t%s\t3 windows (detached)\t%s\n' "$mock_identity_prefix" "$id" "$fresh" "$name"
+    done < <(mock_inventory)
+}
+
 if [[ -n "${MOCK_TMUX_SERVER_FILE:-}" &&
     ! -f "$MOCK_TMUX_SERVER_FILE" && "${args[0]:-}" != "new-session" ]]; then
     exit 1
@@ -83,6 +160,10 @@ case "${args[0]:-}" in
         fi
         ;;
     list-sessions)
+        if [[ "${args[2]:-}" == '#{pid}:#{start_time}:#{session_id}'$'\t'* ]]; then
+            mock_inventory_rows
+            exit 0
+        fi
         for _arg in "${args[@]}"; do
             if [[ "$_arg" == *'#{@ds_managed}'* || "$_arg" == *'#{@ds_shell}'* ]]; then
                 _opt_session_id="${MOCK_TMUX_SESSION_ID:-}"
@@ -111,9 +192,7 @@ case "${args[0]:-}" in
         done
         for _arg in "${args[@]}"; do
             if [[ "$_arg" == '#{session_name}' ]]; then
-                for _session_name in ${MOCK_SESSIONS:-}; do
-                    printf '%s\n' "$_session_name"
-                done
+                mock_inventory | cut -f1
                 exit 0
             fi
         done
@@ -179,7 +258,7 @@ case "${args[0]:-}" in
         ;;
     show-environment)
         # show-environment -t =<session> DS_MANAGED|DS_SHELL_NAME
-        _se_name="${args[2]#=}"
+        _se_name=$(mock_name "${args[2]}")
         if [[ "${args[3]:-}" == "DS_SHELL_NAME" &&
             " ${MOCK_DS_MANAGED:-} " == *" $_se_name "* ]]; then
             if [[ "${MOCK_DS_SHELL_UNSET:-0}" == "1" ]]; then
@@ -205,8 +284,24 @@ case "${args[0]:-}" in
                 [[ "$_a" == =* ]] && exit 0
             done
         fi
+        if [[ "${args[*]}" == *'#{pid}:#{start_time}:#{session_id}'$'\t'* ]]; then
+            _current="${MOCK_CURRENT_SESSION:-ds}"
+            _row=$(mock_inventory_rows | tail -n 1)
+            _current_id="${MOCK_TMUX_SESSION_ID:-\$1}"
+            [[ -z "$_row" ]] || _current_id="${_row%%$'\t'*}"
+            printf '%s:%s\t0\t3 windows (detached)\t%s\n' "$mock_identity_prefix" "${_current_id##*:}" "$_current"
+            exit 0
+        fi
+        if [[ "${args[*]}" == *'#{pid}:#{start_time}:#{session_id}'* ]]; then
+            printf '%s:%s\n' "$mock_identity_prefix" "${args[3]:-\$1}"
+            exit 0
+        fi
         # Support session name query and info format
         for _a in "${args[@]}"; do
+            if [[ "$_a" == '#{pid}:#{start_time}' ]]; then
+                printf '%s\n' "$mock_identity_prefix"
+                exit 0
+            fi
             if [[ "$_a" == *'#{start_time}'* ]]; then
                 echo "${MOCK_TMUX_START_TIME:-1234567890}"
                 exit 0
@@ -263,6 +358,7 @@ case "${args[0]:-}" in
             if [[ "$_se_opt_name" == =* ]]; then
                 exit 0
             fi
+            _se_opt_name=$(mock_name "$_se_opt_name")
             if [[ " ${MOCK_DS_OPTION_MANAGED:-} " == *" $_se_opt_name "* ]]; then
                 if [[ " ${args[*]} " == *" @ds_shell"* ]]; then
                     echo "${MOCK_DS_SHELL_NAME:-bash}"
@@ -360,11 +456,11 @@ case "${args[0]:-}" in
             : >"$MOCK_TMUX_SERVER_FILE"
         fi
         if [[ " ${args[*]} " == *" -P "* ]]; then
-            printf '%s\n' "${MOCK_TMUX_NEW_SESSION_ID:-\$1}"
+            printf '%s:%s\n' "$mock_identity_prefix" "${MOCK_TMUX_NEW_SESSION_ID:-\$1}"
         fi
         exit 0
         ;;
-    attach|switch-client|kill-session|rename-window|split-window|new-window|select-window|send-keys|set-window-option)
+    if-shell|attach|switch-client|kill-session|rename-window|split-window|new-window|select-window|send-keys|set-window-option)
         exit 0
         ;;
 esac
@@ -1546,11 +1642,8 @@ DS_UPTERM_PID_FILE="$(_upterm_pid_file)"
 result=$(_do_session 2>&1)
 log=$(_tmux_log)
 _assert_contains "no-attach: creates tmux session" "tmux new-session -d -s ds" "$log"
-if echo "$log" | grep -qx 'tmux attach -t =ds'; then
-  _fail "no-attach: skips local attach"
-else
-  _pass "no-attach: skips local attach"
-fi
+_assert_not_contains "no-attach: skips local attach" "attach-session -t" "$log"
+_assert_not_contains "no-attach: skips client switch" "switch-client -t" "$log"
 
 # Test --share action with existing session
 _reset_tmux_log
@@ -1592,6 +1685,146 @@ if ((initial_share_stop_rc == 0)); then
   _pass "unshare: initial share cleanup succeeds"
 else
   _fail "unshare: initial share cleanup failed: $initial_share_stop_output"
+fi
+
+# Reuse the real Upterm lifecycle and its network-free upterm stand-in. The
+# target lookup is supplied by ds and tested separately with private servers.
+_test_upterm_target_cleanup() (
+  FAIL=0
+  local current="12:100:\$1" other_server="13:100:\$1" restarted="12:101:\$1"
+  local replacement="12:100:\$2" selected log_dir push_log rc output
+  local change_after_lookup="" session_file owner_file stale_token
+  log_dir=$(_tmpdir) || return 1
+  push_log="$log_dir/push"
+  selected="$other_server"
+  # shellcheck disable=SC2329 # The sourced backend calls the ds lookup.
+  _tmux_session_identity() {
+    [[ -d "$(_upterm_operation_lock_dir)" && "$1" == "${selected##*:}" ]] || return 1
+    if [[ -n "$change_after_lookup" ]]; then
+      if [[ -f "$change_after_lookup" ]]; then
+        printf '%s\n' "$other_server"
+        return
+      fi
+      : >"$change_after_lookup"
+    fi
+    printf '%s\n' "$selected"
+  }
+  # shellcheck disable=SC2329 # The remote cleanup path calls both doubles.
+  _upterm_source_host() { printf 'fixture\n'; }
+  # shellcheck disable=SC2329
+  ssh() { printf '%s\n' "${*: -1}" >"$push_log"; }
+
+  rc=0
+  _share_stop_target shared "$current" >"$log_dir/empty" 2>&1 || rc=$?
+  _assert_exit "share target: no lifecycle is a successful no-op" 0 "$rc"
+  # shellcheck disable=SC2329 # The scoped stop calls this action under its lock.
+  _scoped_kill_callback() {
+    [[ -d "$(_upterm_operation_lock_dir)" && ! -e "$DS_SHARE_INFO_FILE" ]] || return 1
+    : >"$log_dir/killed"
+  }
+  rc=0
+  _share_stop_target shared "$current" _scoped_kill_callback >"$log_dir/empty-kill" 2>&1 || rc=$?
+  _assert_exit "share target: empty-lifecycle kill can run under the lock" 0 "$rc"
+  _assert_file_exists "share target: kill ran before unlocking" "$log_dir/killed"
+  rm -f "$log_dir/killed"
+  rc=0
+  MOCK_UPTERM_SLEEP=30 _share_start shared "$current" >"$log_dir/stale" 2>&1 || rc=$?
+  _assert_exit "share target: start rejects a changed lifetime under the lock" 1 "$rc"
+  _assert_file_missing "share target: stale selection publishes no connection info" "$DS_SHARE_INFO_FILE"
+  _share_stop shared >/dev/null 2>&1 || return 1
+
+  selected="$current"
+  change_after_lookup="$log_dir/lookup"
+  : >"$TMUX_LOG"
+  rc=0
+  MOCK_UPTERM_SLEEP=30 _share_start shared "$current" >"$log_dir/late-drift" 2>&1 || rc=$?
+  _assert_exit "share target: startup catches target drift after the first probe" 1 "$rc"
+  _assert_not_contains "share target: late drift does not start the Upterm host" \
+    'upterm host' "$(<"$TMUX_LOG")"
+  _assert_file_missing "share target: late drift leaves no lifecycle reservation" \
+    "$(_upterm_known_hosts_owner_file)"
+  change_after_lookup=""
+  if ! MOCK_UPTERM_SLEEP=30 _share_start shared "$current" >"$log_dir/start" 2>&1; then
+    cat "$log_dir/late-drift" "$log_dir/start" >&2
+    return 1
+  fi
+  _assert_eq "share target: listing still returns the stored name" shared "$(_share_current_session)"
+  rc=0
+  _share_stop_target shared "$other_server" >"$log_dir/other" 2>&1 || rc=$?
+  _assert_exit "share target: another server with the same name and ID is ignored" 0 "$rc"
+  _assert_file_exists "share target: another server leaves the share published" "$DS_SHARE_INFO_FILE"
+  rc=0
+  _share_stop_target shared "$restarted" >"$log_dir/restarted" 2>&1 || rc=$?
+  _assert_exit "share target: a restarted server with a reused PID and ID is ignored" 0 "$rc"
+  _assert_file_exists "share target: a restarted server leaves the share published" "$DS_SHARE_INFO_FILE"
+  rc=0
+  _share_stop_target shared "$replacement" >"$log_dir/replacement" 2>&1 || rc=$?
+  _assert_exit "share target: a same-server replacement with the same name is ignored" 0 "$rc"
+  _assert_file_exists "share target: replacement leaves the share published" "$DS_SHARE_INFO_FILE"
+
+  session_file=$(_upterm_session_file)
+  owner_file=$(_upterm_known_hosts_owner_file)
+  _upterm_read_snapshot_owner "$owner_file" || return 1
+  stale_token=00000000000000000000000000000000
+  [[ "$stale_token" != "$_UPTERM_SNAPSHOT_TOKEN" ]] || stale_token=11111111111111111111111111111111
+  mv "$session_file" "$log_dir/session" || return 1
+  _upterm_write_session_file "$session_file" "$stale_token" shared "$current" || return 1
+  rc=0
+  _share_stop_target shared "$current" >"$log_dir/stale-token" 2>&1 || rc=$?
+  _assert_exit "share target: exact identity from an obsolete lifecycle record is ignored" 0 "$rc"
+  _assert_file_exists "share target: obsolete token leaves the active share published" "$DS_SHARE_INFO_FILE"
+  mv "$log_dir/session" "$session_file" || return 1
+
+  mv "$owner_file" "$log_dir/owner" || return 1
+  printf 'malformed\n' >"$owner_file" || return 1
+  rc=0
+  _share_stop_target shared "$other_server" >"$log_dir/malformed-other" 2>&1 || rc=$?
+  _assert_exit "share target: unrelated target ignores unreadable ownership" 0 "$rc"
+  rc=0
+  _share_stop_target shared "$current" >"$log_dir/malformed-match" 2>&1 || rc=$?
+  _assert_exit "share target: matching target reports unreadable ownership" 1 "$rc"
+  _assert_file_exists "share target: unreadable ownership leaves the share published" "$DS_SHARE_INFO_FILE"
+  mv "$log_dir/owner" "$owner_file" || return 1
+
+  selected="$other_server"
+  rc=0
+  _share_start shared "$other_server" >"$log_dir/refresh" 2>&1 || rc=$?
+  _assert_exit "share target: same-name share on another server cannot renew the active share" 1 "$rc"
+
+  selected="$current"
+  rc=0
+  _share_start renamed "$current" >"$log_dir/rename" 2>&1 || rc=$?
+  _assert_exit "share target: the same lifetime can renew after a rename" 0 "$rc"
+  rc=0
+  DS_UPTERM_PUSH=mock-host _share_stop_target renamed "$current" _scoped_kill_callback >"$log_dir/stop" 2>&1 || rc=$?
+  _assert_file_exists "share target: matched share is stopped before kill under the lock" "$log_dir/killed"
+  _assert_exit "share target: match stops without reacquiring the lifecycle lock" 0 "$rc"
+  if ((rc != 0)); then cat "$log_dir/stop" >&2; fi
+  _assert_file_missing "share target: match removes share connection info" "$DS_SHARE_INFO_FILE"
+  output=""
+  [[ ! -f "$push_log" ]] || output=$(<"$push_log")
+  _assert_contains "share target: renamed cleanup uses the originally published remote name" \
+    'ds.upterm-fixture-shared.share' "$output"
+  _share_stop shared >/dev/null 2>&1 || return 1
+
+  if ! MOCK_UPTERM_SLEEP=30 _share_start legacy >"$log_dir/legacy" 2>&1; then
+    cat "$log_dir/legacy" >&2
+    return 1
+  fi
+  rc=0
+  _share_stop_target legacy "$current" >"$log_dir/legacy-auto" 2>&1 || rc=$?
+  _assert_exit "share target: name-only legacy record is ignored" 0 "$rc"
+  _assert_file_exists "share target: legacy share remains published" "$DS_SHARE_INFO_FILE"
+  rc=0
+  _share_stop legacy >"$log_dir/legacy-explicit" 2>&1 || rc=$?
+  _assert_exit "share target: legacy share still supports explicit unshare" 0 "$rc"
+  _assert_file_missing "share target: explicit unshare removes legacy connection info" "$DS_SHARE_INFO_FILE"
+  ((FAIL == 0))
+)
+if _test_upterm_target_cleanup; then
+  _pass "share target: scoped lifecycle checks"
+else
+  _fail "share target: scoped lifecycle checks"
 fi
 
 # Test --unshare action (no daemon running)
@@ -5482,6 +5715,13 @@ cat >"$MOCK_BIN/ds" <<MOCK
 printf 'expected=%s expiry=%s args=%s\n' \
   "\${DS_UPTERM_EXPECTED_TOKEN:-}" "\${DS_UPTERM_TTL_EXPIRY_TOKEN:-}" "\$*" \
   >>"${DS_UNSHARE_LOG}"
+if [[ -n "\${MOCK_UPTERM_REAL_STOP_LOG:-}" ]]; then
+  status=0
+  env -u DS_SOURCED bash "$SCRIPT_DIR/../bin/ds" "\$@" \
+    >>"\${MOCK_UPTERM_REAL_STOP_LOG}.out" 2>&1 || status=\$?
+  printf '%s\n' "\$status" >>"\$MOCK_UPTERM_REAL_STOP_LOG"
+  exit "\$status"
+fi
 MOCK
 chmod +x "$MOCK_BIN/ds"
 
@@ -5695,13 +5935,81 @@ for ((ttl_attempt = 0; ttl_attempt < 1000; ttl_attempt++)); do
 done
 unshare_calls=$(<"$DS_UNSHARE_LOG")
 _assert_contains "watcher: expiry carries its expected lifecycle token" \
-  "expected=$ttl_token_a expiry=$ttl_token_a args=--unshare myses" "$unshare_calls"
+  "expected=$ttl_token_a expiry=$ttl_token_a args=--unshare myses --share-via upterm" "$unshare_calls"
 for ((ttl_attempt = 0; ttl_attempt < 500; ttl_attempt++)); do
   [[ ! -e "$ttl_control_a" && ! -L "$ttl_control_a" ]] && break
   sleep 0.01
 done
 _assert_file_missing "watcher: natural expiry removes exact watcher state" \
   "$ttl_control_a"
+
+_test_ttl_busy_expiry() {
+  local fixture
+  fixture=$(_tmpdir) || return 1
+  DS_STATE_DIR="$fixture/state" _test_ttl_busy_expiry_in_fixture "$1" "$fixture"
+}
+
+_test_ttl_busy_expiry_in_fixture() (
+  local outcome="$1" fixture="$2" operation_token="" token control attempt second
+  export MOCK_UPTERM_REAL_STOP_LOG="$fixture/expiry"
+  DS_SHARE_INFO_FILE="$(_default_share_info_file)"
+  DS_UPTERM_PID_FILE=""
+  DS_UPTERM_HOST=""
+  DS_UPTERM_KNOWN_HOSTS=""
+  DS_UPTERM_GITHUB_USER="testuser"
+  DS_UPTERM_PUSH=""
+  trap '
+    [[ -z "${operation_token:-}" ]] || _upterm_release_operation_lock "$operation_token"
+    _share_stop ttl-busy >/dev/null 2>&1 || true
+  ' EXIT
+  DS_UPTERM_SHARE_TTL=1 MOCK_UPTERM_SLEEP=30 _share_start ttl-busy >/dev/null || return 1
+  _upterm_read_snapshot_owner "$(_upterm_known_hosts_owner_file)" || return 1
+  token="$_UPTERM_SNAPSHOT_TOKEN"
+  control=$(_upterm_ttl_control_dir "$token") || return 1
+  _upterm_acquire_operation_lock operation_token || return 1
+
+  # Require two completed expiry attempts before permitting the lock to be
+  # released. A one-shot watcher disappears after the first busy exit.
+  for ((attempt = 0; attempt < 1000; attempt++)); do
+    [[ -d "$control" ]] || break
+    if [[ -r "$MOCK_UPTERM_REAL_STOP_LOG" ]] && {
+      read -r _ && read -r second
+    } <"$MOCK_UPTERM_REAL_STOP_LOG"; then
+      break
+    fi
+    sleep 0.01
+  done
+  if [[ -z "${second:-}" || ! -d "$control" || ! -f "$DS_SHARE_INFO_FILE" ]]; then
+    echo "expiry did not retry a busy lifecycle operation" >&2
+    [[ ! -f "$MOCK_UPTERM_REAL_STOP_LOG.out" ]] || cat "$MOCK_UPTERM_REAL_STOP_LOG.out" >&2
+    return 1
+  fi
+
+  if [[ "$outcome" == cancel ]]; then
+    # A reset or explicit stop holds this lock while waiting for cancellation.
+    _upterm_cancel_ttl_watcher "$token" || return 1
+    [[ ! -e "$control" && -f "$DS_SHARE_INFO_FILE" ]] || return 1
+  else
+    _upterm_release_operation_lock "$operation_token" || return 1
+    operation_token=""
+    for ((attempt = 0; attempt < 1000; attempt++)); do
+      [[ -e "$control" || -e "$DS_SHARE_INFO_FILE" ]] || return 0
+      sleep 0.01
+    done
+    cat "$MOCK_UPTERM_REAL_STOP_LOG.out" >&2
+    return 1
+  fi
+)
+if _test_ttl_busy_expiry expire; then
+  _pass "watcher: expiry stops the share after a busy lifecycle operation"
+else
+  _fail "watcher: expiry stops the share after a busy lifecycle operation"
+fi
+if _test_ttl_busy_expiry cancel; then
+  _pass "watcher: busy expiry acknowledges exact cancellation under the lifecycle lock"
+else
+  _fail "watcher: busy expiry acknowledges exact cancellation under the lifecycle lock"
+fi
 
 ttl_guard_dir=$(_tmpdir)
 ttl_guard_snapshot=$(_upterm_known_hosts_snapshot_file "$ttl_token_b")
@@ -5816,13 +6124,13 @@ PROFILE="ds"
 _do_session
 log=$(_tmux_log)
 _assert_contains "default → session 'ds'" "new-session -d -s ds" "$log"
-_assert_contains "tags session with DS_MANAGED" "set-environment -t ds DS_MANAGED 1" "$log"
+_assert_contains "tags session with DS_MANAGED" "set-environment -t \$1 DS_MANAGED 1" "$log"
 _assert_contains "new session publishes status marker by session ID" \
   "set-option -t \$1 @ds_status_labels_version $_DS_STATUS_LABELS_VERSION:\$1" "$log"
 _assert_contains "display label includes host and session" \
-  "set-option -t ds status-left [ $_DS_HOST_LABEL_FORMAT$_DS_HOST_LABEL_SEPARATOR#S ]" "$log"
+  "set-option -t \$1 status-left [ $_DS_HOST_LABEL_FORMAT$_DS_HOST_LABEL_SEPARATOR#S ]" "$log"
 _assert_contains "pane title hook keeps future windows host-free" \
-  "set-hook -t ds $_DS_PANE_BORDER_HOOK set-window-option pane-border-format \" #{pane_current_command} \"" "$log"
+  "set-hook -t \$1 $_DS_PANE_BORDER_HOOK set-window-option pane-border-format \" #{pane_current_command} \"" "$log"
 _assert_contains "pane title repairs initial window" \
   "set-window-option -t %1 pane-border-format  #{pane_current_command}" "$log"
 _assert_not_contains "display label does not rename session" "rename-session" "$log"
@@ -5859,7 +6167,7 @@ PROFILE="ds"
 _do_session
 log=$(_tmux_log)
 _assert_contains "myproject → session 'myproject'" "new-session -d -s myproject" "$log"
-_assert_contains "myproject tags with DS_MANAGED" "set-environment -t myproject DS_MANAGED 1" "$log"
+_assert_contains "myproject tags with DS_MANAGED" "set-environment -t \$1 DS_MANAGED 1" "$log"
 
 _assert_eq "status-left fallback adds host to short session format" \
   "[ $_DS_HOST_LABEL_FORMAT$_DS_HOST_LABEL_SEPARATOR#S ] " "$(_status_left_with_host '[ #S ] ')"
@@ -5898,6 +6206,8 @@ _assert_eq "tmux command quoting preserves spaces and quotes" \
 
 echo ""
 echo "=== Session attachment ==="
+
+_resurrect_guard="tmux if-shell -F #{==:$_DS_TMUX_GENERATION_FORMAT,12:1234567890}"
 
 # tmux-resurrect preserves layouts but not ds's session-local environment.
 # The integration rows travel inside the exact resurrect snapshot so metadata
@@ -5948,21 +6258,21 @@ set -e
 _assert_exit "resurrect metadata: restore succeeds" 0 "$_resurrect_restore_rc"
 _resurrect_restore_log=$(_tmux_log)
 _assert_contains "resurrect metadata: restores ds ownership" \
-  "tmux set-environment -t restored-ds DS_MANAGED 1" \
+  "tmux set-environment -t \$1 DS_MANAGED 1" \
   "$_resurrect_restore_log"
 _assert_contains "resurrect metadata: restores selected shell" \
-  "tmux set-environment -t restored-ds DS_SHELL_NAME bash" \
+  "tmux set-environment -t \$1 DS_SHELL_NAME bash" \
   "$_resurrect_restore_log"
 _assert_contains "resurrect metadata: restores login-shell default" \
-  "tmux set-option -t restored-ds default-command exec $(command -v bash) -l" \
+  "tmux set-option -t \$1 default-command exec $(command -v bash) -l" \
   "$_resurrect_restore_log"
 _assert_contains "resurrect metadata: marks this server restore complete" \
-  "tmux set-option -g @ds_resurrect_restored_at 1234567890" \
+  "$_resurrect_guard set-option -g @ds_resurrect_restored_at 1234567890" \
   "$_resurrect_restore_log"
 _reset_tmux_log
 _do_resurrect_begin
 _assert_contains "resurrect metadata: marks this server restore in progress" \
-  "tmux set-option -g @ds_resurrect_restoring_at 1234567890" "$(_tmux_log)"
+  "$_resurrect_guard set-option -g @ds_resurrect_restoring_at 1234567890" "$(_tmux_log)"
 
 _resurrect_wait_dir=$(_tmpdir)
 _resurrect_wait_marker=$(_tmpdir)/marker
@@ -6288,7 +6598,8 @@ export MOCK_SESSIONS="ds"
 export MOCK_TMUX_SESSION_ROWS=$'ds-old\t$7\t0:$7\nds\t$8\t1:$8'
 unset MOCK_TMUX_LOCAL_STATUS_LEFT MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT
 unset MOCK_TMUX_LOCAL_STATUS_LEFT_SET MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT_SET
-_session_query=$'tmux list-sessions -F #{session_name}\t#{session_id}\t#{@ds_status_labels_version}'
+_session_query="tmux -u list-sessions -F $_DS_TMUX_SESSION_FORMAT"
+_guarded_attach="tmux if-shell -F -t \$8 #{==:$_DS_TMUX_IDENTITY_FORMAT,12:1234567890:\$8} attach-session -t '\$8' run-shell 'exit 1'"
 for _warm_windows in '%1' $'%1\n%2\n%3\n%4\n%5'; do
   _reset_tmux_log
   export MOCK_TMUX_WINDOWS="$_warm_windows"
@@ -6303,11 +6614,13 @@ _reset_tmux_log
 export MOCK_TMUX_WINDOWS="%1"
 TMUX="" HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
   "$SCRIPT_DIR/../bin/ds" ds
-_assert_eq "warm public attach uses one query plus attach" \
-  "$_session_query"$'\ntmux attach -t =ds' "$(_tmux_log)"
+_assert_eq "warm public attach uses one query plus guarded attach" \
+  "$_session_query"$'\n'"$_guarded_attach" "$(_tmux_log)"
 
 # A missing, old, or same-version marker from a replaced tmux session performs
-# reconciliation and publishes the version bound to the current session ID.
+# reconciliation only for a managed session and publishes the version bound to
+# the current session ID.
+export MOCK_DS_MANAGED="ds"
 for _legacy_case in missing old session-id; do
   _reset_tmux_log
   case "$_legacy_case" in
@@ -6326,7 +6639,7 @@ for _legacy_case in missing old session-id; do
     "$SCRIPT_DIR/../bin/ds" --no-attach ds
   _legacy_log=$(_tmux_log)
   _assert_contains "legacy labels ($_legacy_case): reconciles pane hook" \
-    "tmux set-hook -t ds $_DS_PANE_BORDER_HOOK" "$_legacy_log"
+    "tmux set-hook -t \$8 $_DS_PANE_BORDER_HOOK" "$_legacy_log"
   _assert_eq "legacy labels ($_legacy_case): publishes marker last" \
     "tmux set-option -t \$8 @ds_status_labels_version 1:\$8" \
     "$(tail -n 1 <<<"$_legacy_log")"
@@ -6343,7 +6656,7 @@ HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
   "$SCRIPT_DIR/../bin/ds" --no-attach ds
 _local_override_log=$(_tmux_log)
 _assert_not_contains "legacy labels: preserves local status-left" \
-  "tmux set-option -t ds status-left" "$_local_override_log"
+  "tmux set-option -t \$8 status-left" "$_local_override_log"
 _assert_not_contains "legacy labels: preserves all local pane borders" \
   "tmux set-window-option -t %" "$_local_override_log"
 _assert_eq "legacy labels: inspects all five local pane borders" \
@@ -6363,7 +6676,7 @@ export MOCK_TMUX_FAIL_SET_HOOK=1
 TMUX="" HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
   "$SCRIPT_DIR/../bin/ds" ds
 _failed_label_log=$(_tmux_log)
-_assert_contains "failed labels: still attaches" "tmux attach -t =ds" "$_failed_label_log"
+_assert_contains "failed labels: still attaches" "attach-session -t '\$8'" "$_failed_label_log"
 _assert_not_contains "failed labels: does not publish marker" \
   "tmux set-option -t \$8 @ds_status_labels_version" "$_failed_label_log"
 
@@ -6373,11 +6686,11 @@ TMUX="" HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
   "$SCRIPT_DIR/../bin/ds" ds
 _retry_label_log=$(_tmux_log)
 _assert_contains "failed labels: next call retries reconciliation" \
-  "tmux set-hook -t ds $_DS_PANE_BORDER_HOOK" "$_retry_label_log"
+  "tmux set-hook -t \$8 $_DS_PANE_BORDER_HOOK" "$_retry_label_log"
 _assert_contains "failed labels: successful retry publishes marker" \
   "tmux set-option -t \$8 @ds_status_labels_version 1:\$8" "$_retry_label_log"
 _assert_eq "failed labels: successful retry still attaches last" \
-  "tmux attach -t =ds" "$(tail -n 1 <<<"$_retry_label_log")"
+  "$_guarded_attach" "$(tail -n 1 <<<"$_retry_label_log")"
 
 # Persist the mock marker like tmux does. The first call repairs a legacy
 # session; the second must observe the published marker and take the warm path.
@@ -6395,11 +6708,11 @@ HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
   "$SCRIPT_DIR/../bin/ds" --no-attach ds
 _assert_eq "status marker: persisted state enables the next warm path" \
   "$_session_query" "$(_tmux_log)"
-unset MOCK_DS_STATUS_LABELS_STATE_FILE MOCK_TMUX_SESSION_ID MOCK_SESSIONS
+unset MOCK_DS_STATUS_LABELS_STATE_FILE MOCK_TMUX_SESSION_ID MOCK_SESSIONS MOCK_DS_MANAGED
 
 unset MOCK_TMUX_SESSION_ROWS MOCK_TMUX_WINDOWS
 
-# When session exists, _do_session should attach instead of creating
+# An existing native session attaches as-is, even with no label marker.
 _reset_tmux_log
 export MOCK_SESSIONS="ds"
 SESSION="ds"
@@ -6408,17 +6721,24 @@ unset TMUX 2>/dev/null || true
 unset MOCK_TMUX_WINDOWS MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT_SET
 _do_session
 log=$(_tmux_log)
-_assert_contains "existing session: attaches" "attach -t =ds" "$log"
-_assert_not_contains "existing session: no new-session" "new-session" "$log"
+_assert_contains "existing native session: attaches" "attach-session -t '\$1'" "$log"
+_assert_eq "existing native session: no setup or ownership changes" "" \
+  "$(grep -E '^tmux (new-|set-|rename-|split-window|send-keys)' <<<"$log" || true)"
+
+# An existing legacy ds session keeps its layout and refreshes stale labels.
+_reset_tmux_log
+export MOCK_DS_MANAGED="ds"
+_do_session
+log=$(_tmux_log)
+_assert_contains "existing managed session: attaches" "attach-session -t '\$1'" "$log"
+_assert_not_contains "existing managed session: no new-session" "new-session" "$log"
 _assert_contains "existing session: refreshes display label" \
-  "set-option -t ds status-left [ $_DS_HOST_LABEL_FORMAT$_DS_HOST_LABEL_SEPARATOR#S ]" "$log"
+  "set-option -t \$1 status-left [ $_DS_HOST_LABEL_FORMAT$_DS_HOST_LABEL_SEPARATOR#S ]" "$log"
 _assert_contains "existing session: refreshes future pane titles" \
-  "set-hook -t ds $_DS_PANE_BORDER_HOOK set-window-option pane-border-format \" #{pane_current_command} \"" "$log"
+  "set-hook -t \$1 $_DS_PANE_BORDER_HOOK set-window-option pane-border-format \" #{pane_current_command} \"" "$log"
 _assert_contains "existing session: refreshes current pane title" \
   "set-window-option -t %1 pane-border-format  #{pane_current_command}" "$log"
 _assert_not_contains "existing session: display label does not rename session" "rename-session" "$log"
-_assert_not_contains "existing native session: does not claim ds ownership" \
-  "set-environment -t ds DS_MANAGED 1" "$log"
 
 _reset_tmux_log
 export MOCK_TMUX_WINDOWS=$'%1\n%2'
@@ -6436,9 +6756,9 @@ export MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT=" custom-pane "
 _do_session
 log=$(_tmux_log)
 _assert_not_contains "existing session: keeps local status-left override" \
-  "set-option -t ds status-left" "$log"
+  "set-option -t \$1 status-left" "$log"
 _assert_contains "existing session: still installs pane hook with local pane override" \
-  "set-hook -t ds $_DS_PANE_BORDER_HOOK" "$log"
+  "set-hook -t \$1 $_DS_PANE_BORDER_HOOK" "$log"
 _assert_not_contains "existing session: keeps current local pane-border override" \
   "set-window-option -t %1 pane-border-format" "$log"
 unset MOCK_TMUX_LOCAL_STATUS_LEFT MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT
@@ -6449,7 +6769,7 @@ export MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT_SET=1
 _do_session
 log=$(_tmux_log)
 _assert_not_contains "existing session: keeps empty local status-left override" \
-  "set-option -t ds status-left" "$log"
+  "set-option -t \$1 status-left" "$log"
 _assert_not_contains "existing session: keeps empty local pane-border override" \
   "set-window-option -t %1 pane-border-format" "$log"
 unset MOCK_TMUX_LOCAL_STATUS_LEFT_SET MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT_SET
@@ -6459,9 +6779,9 @@ _reset_tmux_log
 export TMUX="/tmp/tmux-test/default,12345,0"
 _do_session
 log=$(_tmux_log)
-_assert_contains "inside tmux: switch-client" "switch-client -t =ds" "$log"
-_assert_not_contains "inside tmux: no attach" "attach -t" "$log"
-unset TMUX
+_assert_contains "inside tmux: switch-client" "switch-client -t '\$1'" "$log"
+_assert_not_contains "inside tmux: no attach" "attach-session -t" "$log"
+unset TMUX MOCK_SESSIONS MOCK_DS_MANAGED
 
 # ---------------------------------------------------------------------------
 # Tests: List sessions
@@ -6478,17 +6798,17 @@ export MOCK_DS_MANAGED=" myproject work"
 result=$(_do_list)
 _assert_contains "list shows managed session myproject" "myproject:" "$result"
 _assert_contains "list shows managed session work" "work:" "$result"
-_assert_not_contains "list excludes unmanaged session" "other-session" "$result"
+_assert_contains "list shows native session" "other-session:" "$result"
 
 export MOCK_TMUX_LS="only-unmanaged"
 export MOCK_DS_MANAGED=""
 result=$(_do_list)
-_assert_contains "no managed sessions shows message" "no active ds sessions" "$result"
+_assert_eq "list shows a native-only server" "only-unmanaged: 3 windows (detached)" "$result"
 
 export MOCK_TMUX_LS=""
 export MOCK_DS_MANAGED=""
 result=$(_do_list)
-_assert_contains "empty list shows message" "no active ds sessions" "$result"
+_assert_contains "empty list shows message" "no active tmux sessions" "$result"
 
 # Info column is read from the combined query (not a second per-session lookup).
 export MOCK_TMUX_LS="a
@@ -6499,10 +6819,10 @@ export MOCK_DS_MANAGED=" a b c d"
 _reset_tmux_log
 result=$(_do_list)
 _assert_contains "list: info column populated" "a: 3 windows (detached)" "$result"
-# Perf regression: _do_list must call `tmux ls` exactly once regardless of the
+# Listing must query the inventory exactly once regardless of the
 # number of sessions. The old code re-ran `tmux ls` per session (O(n^2)).
-_ls_count=$(_tmux_log | grep -c '^tmux ls')
-_assert_eq "list: single tmux ls call for 4 sessions" "1" "$_ls_count"
+_ls_count=$(_tmux_log | grep -c '^tmux -u list-sessions')
+_assert_eq "list: single inventory call for 4 sessions" "1" "$_ls_count"
 
 # ---------------------------------------------------------------------------
 # Tests: Kill session
@@ -6513,11 +6833,12 @@ echo "=== Kill session ==="
 
 # Kill with explicit session
 _reset_tmux_log
+unset MOCK_TMUX_LS
 export MOCK_SESSIONS="myproject"
 SESSION="myproject"
 result=$(_do_kill)
 log=$(_tmux_log)
-_assert_contains "kill explicit: kills target" "kill-session -t =myproject" "$log"
+_assert_contains "kill explicit: kills target" "kill-session -t '\$1'" "$log"
 _assert_contains "kill explicit: reports killed" "killed myproject" "$result"
 
 # Kill nonexistent session
@@ -6541,9 +6862,9 @@ export MOCK_DS_MANAGED=" myproject work"
 _reset_tmux_log
 result=$(_do_killall)
 log=$(_tmux_log)
-_assert_contains "killall: kills myproject" "kill-session -t =myproject" "$log"
-_assert_contains "killall: kills work" "kill-session -t =work" "$log"
-_assert_not_contains "killall: skips unmanaged" "kill-session -t =other-session" "$log"
+_assert_contains "killall: kills myproject" "kill-session -t '\$1'" "$log"
+_assert_contains "killall: kills work" "kill-session -t '\$2'" "$log"
+_assert_not_contains "killall: skips unmanaged" "kill-session -t '\$3'" "$log"
 
 export MOCK_TMUX_LS="unmanaged-only"
 export MOCK_DS_MANAGED=""
@@ -6617,11 +6938,11 @@ _assert_contains "ds resurrect save: appends metadata" $'ds-v1\tds\tbash' \
 _reset_tmux_log
 "$SCRIPT_DIR/../bin/ds" resurrect restore "$_cli_resurrect_file"
 _assert_contains "ds resurrect restore: restores metadata" \
-  "tmux set-environment -t ds DS_MANAGED 1" "$(_tmux_log)"
+  "tmux set-environment -t \$1 DS_MANAGED 1" "$(_tmux_log)"
 _reset_tmux_log
 "$SCRIPT_DIR/../bin/ds" resurrect begin
 _assert_contains "ds resurrect begin: publishes lifecycle marker" \
-  "tmux set-option -g @ds_resurrect_restoring_at 1234567890" "$(_tmux_log)"
+  "$_resurrect_guard set-option -g @ds_resurrect_restoring_at 1234567890" "$(_tmux_log)"
 result=$("$SCRIPT_DIR/../bin/ds" resurrect save 2>&1 || true)
 _assert_contains "ds resurrect save: requires a snapshot" \
   "requires a snapshot file" "$result"
@@ -6636,14 +6957,14 @@ _reset_tmux_log
   "$SCRIPT_DIR/../bin/ds" resurrect restore '@snapshot'
 )
 _assert_contains "ds resurrect restore: consumes @-prefixed file literally" \
-  "tmux set-environment -t ds DS_MANAGED 1" "$(_tmux_log)"
+  "tmux set-environment -t \$1 DS_MANAGED 1" "$(_tmux_log)"
 export MOCK_SESSIONS=""
 export MOCK_DS_MANAGED=""
 unset MOCK_DS_SHELL_NAME
 
 # -l with no sessions
 result=$("$SCRIPT_DIR/../bin/ds" -l 2>&1)
-_assert_contains "ds -l empty: shows message" "no active ds sessions" "$result"
+_assert_contains "ds -l empty: shows message" "no active tmux sessions" "$result"
 
 # Arbitrary name → creates session with ds profile (no error)
 _reset_tmux_log
@@ -7412,10 +7733,10 @@ SESSION="ds"
 PROFILE="ds"
 _do_session
 log=$(_tmux_log)
-_assert_contains "selected shell propagates into session" "set-environment -t ds DS_SHELL_NAME zsh" "$log"
+_assert_contains "selected shell propagates into session" "set-environment -t \$1 DS_SHELL_NAME zsh" "$log"
 _assert_contains "new-session uses shell login cmd" "new-session" "$log"
 _assert_contains "new-session includes shell -l flag" " -l" "$log"
-_assert_contains "default-command set to shell login cmd" "set-option -t ds default-command" "$log"
+_assert_contains "default-command set to shell login cmd" "set-option -t \$1 default-command" "$log"
 _assert_eq "selected shell helper resolves zsh" "zsh" "$(_shell_name)"
 unset DS_SHELL_NAME
 
@@ -7426,19 +7747,21 @@ unset DS_SHELL_NAME
 echo ""
 echo "=== Attach behavior ==="
 
-# Outside tmux: uses attach
+# Outside tmux: attaches to the selected session identity.
+_attach_identity="12:1234567890:\$9"
+_attach_guard="tmux if-shell -F -t \$9 #{==:$_DS_TMUX_IDENTITY_FORMAT,$_attach_identity}"
 _reset_tmux_log
 unset TMUX 2>/dev/null || true
-_attach "test-session"
-log=$(_tmux_log)
-_assert_contains "outside tmux: attach" "attach -t =test-session" "$log"
+_attach "$_attach_identity"
+_assert_eq "outside tmux: guarded attach" \
+  "$_attach_guard attach-session -t '\$9' run-shell 'exit 1'" "$(_tmux_log)"
 
-# Inside tmux: uses switch-client
+# Inside tmux: the same guard wraps switch-client instead.
 _reset_tmux_log
 export TMUX="/tmp/tmux-test/default,12345,0"
-_attach "test-session"
-log=$(_tmux_log)
-_assert_contains "inside tmux: switch-client" "switch-client -t =test-session" "$log"
+_attach "$_attach_identity"
+_assert_eq "inside tmux: guarded switch-client" \
+  "$_attach_guard switch-client -t '\$9' run-shell 'exit 1'" "$(_tmux_log)"
 unset TMUX
 
 # Restore connect.conf
@@ -8504,11 +8827,13 @@ mkdir -p "$_runtime_home/.config/ds"
 cat >"$_runtime_mock_bin/tmux" <<'SH'
 #!/usr/bin/env bash
 printf 'tmux %s\n' "$*" >>"$DS_TEST_TMUX_LOG"
+if [[ "${1:-}" == -u ]]; then
+  shift
+fi
 case "${1:-}" in
-  has-session) exit 1 ;;
-  # Real tmux prints the new session id on success; ds keys its
-  # create-failure detection on that output.
-  new-session) printf '%s\n' '$9' ;;
+  # ds confirms the same server and session identity before applying the
+  # installed profile. No sessions exist in the mock before creation.
+  new-session|display-message) printf '%s\n' '12:1234567890:$9' ;;
 esac
 exit 0
 SH
@@ -8740,17 +9065,19 @@ _assert_exit "new-session failure: ds exits nonzero" 1 "$_robust_rc"
 _assert_contains "new-session failure: creation was attempted" "new-session -d -s fresh" "$(_tmux_log)"
 _assert_not_contains "new-session failure: no setup after failed create" "set-environment" "$(_tmux_log)"
 
-# A lost create race (list snapshot predates a concurrent creator, so
-# new-session fails duplicate) adopts the winner instead of dying: logins
-# survive instead of dropping the ssh/et session.
+# A lost create race adopts the winner by ID so logins survive, but only
+# the process that successfully created the session may initialize it.
 _reset_tmux_log
 _race_winner_file="$(_tmpdir)/race-winner"
 rm -f "$_race_winner_file"
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" MOCK_TMUX_NEW_SESSION_FAIL=1 MOCK_TMUX_RACE_WINNER_FILE="$_race_winner_file" MOCK_SESSIONS="" "$SCRIPT_DIR/../bin/ds" racesesh --no-attach 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" MOCK_TMUX_NEW_SESSION_FAIL=1 MOCK_TMUX_RACE_WINNER_FILE="$_race_winner_file" MOCK_SESSIONS="" "$SCRIPT_DIR/../bin/ds" chat-racesesh 2>&1) || _robust_rc=$?
 _assert_exit "create race: ds exits zero" 0 "$_robust_rc"
-_assert_contains "create race: creation was attempted" "new-session -d -s racesesh" "$(_tmux_log)"
-_assert_contains "create race: winner adopted and reconciled" "set-environment" "$(_tmux_log)"
+_race_log=$(_tmux_log)
+_assert_contains "create race: creation was attempted" "new-session -d -s chat-racesesh" "$_race_log"
+_assert_contains "create race: ds attaches to winner's ID" "attach-session -t '\$1'" "$_race_log"
+_assert_eq "create race: winner is not profiled or marked managed" "" \
+  "$(grep -E '^tmux (new-window|set-|rename-|split-window|send-keys)' <<<"$_race_log" || true)"
 _assert_not_contains "create race: duplicate noise stays silent" "new-session failed" "$_robust_out"
 
 # Repeated session/host args are a mistake, not last-wins.
@@ -8838,13 +9165,13 @@ fi
 # ---------------------------------------------------------------------------
 # Tests: Hot-path characterization (behavior pins for latency work)
 # ---------------------------------------------------------------------------
-# These pin externally visible behavior (outputs, exit codes, ordering) ahead
-# of hot-path optimization. They must pass unchanged after the optimization.
+# These pin externally visible behavior (outputs, exit codes, ordering) so
+# hot-path optimizations cannot accidentally change it.
 
 echo ""
 echo "=== Hot-path characterization ==="
 
-unset MOCK_TMUX_SESSION_ROWS MOCK_DS_OPTION_MANAGED
+unset MOCK_TMUX_SESSION_ROWS MOCK_DS_OPTION_MANAGED MOCK_SESSIONS
 export MOCK_DS_SHELL_NAME="bash"
 
 # _do_list: exact output, ordering, exit code.
@@ -8856,12 +9183,12 @@ _char_list_rc=$?
 set -e
 _assert_exit "char: list exit code" 0 "$_char_list_rc"
 _assert_eq "char: list exact output and order" \
-  $'alpha: 3 windows (detached)\ngamma: 3 windows (detached)' "$_char_list_out"
+  $'alpha: 3 windows (detached)\nbeta: 3 windows (detached)\ngamma: 3 windows (detached)' "$_char_list_out"
 export MOCK_TMUX_LS="zzz-unmanaged"
 export MOCK_DS_MANAGED=""
-_assert_eq "char: list unmanaged-only message" "(no active ds sessions)" "$(_do_list)"
+_assert_eq "char: list native-only output" "zzz-unmanaged: 3 windows (detached)" "$(_do_list)"
 export MOCK_TMUX_LS=""
-_assert_eq "char: list empty message" "(no active ds sessions)" "$(_do_list)"
+_assert_eq "char: list empty message" "(no active tmux sessions)" "$(_do_list)"
 
 # _do_killall: exact kill set, order, messages, exit code.
 export MOCK_TMUX_LS=$'k1\nk2\nk3'
@@ -8874,8 +9201,9 @@ set -e
 _assert_exit "char: killall exit code" 0 "$_char_killall_rc"
 _assert_eq "char: killall messages in order" $'killed k1\nkilled k3' "$_char_killall_out"
 _char_killall_log=$(_tmux_log)
-_assert_contains "char: killall kills k1" "kill-session -t =k1" "$_char_killall_log"
-_assert_not_contains "char: killall skips k2" "kill-session -t =k2" "$_char_killall_log"
+_assert_contains "char: killall kills k1" "kill-session -t '\$1'" "$_char_killall_log"
+_assert_not_contains "char: killall skips k2" "kill-session -t '\$2'" "$_char_killall_log"
+_assert_contains "char: killall kills k3" "kill-session -t '\$3'" "$_char_killall_log"
 export MOCK_TMUX_LS=""
 export MOCK_DS_MANAGED=""
 _assert_eq "char: killall empty message" "(no active ds sessions)" "$(_do_killall)"
@@ -8913,7 +9241,7 @@ _assert_exit "char: restore exit code" 0 "$_char_restore_rc"
 _assert_not_contains "char: restore skips unknown session" \
   "DS_MANAGED" "$(_tmux_log)"
 _assert_contains "char: restore still marks server restore complete" \
-  "tmux set-option -g @ds_resurrect_restored_at" "$(_tmux_log)"
+  "$_resurrect_guard set-option -g @ds_resurrect_restored_at 1234567890" "$(_tmux_log)"
 
 # _shell_name: output pins (DS_SHELL_NAME wins; SHELL basename; default).
 _assert_eq "char: shell-name honors DS_SHELL_NAME" "zsh" "$(DS_SHELL_NAME=zsh _shell_name)"
@@ -8923,30 +9251,6 @@ _assert_eq "char: shell-name falls back to SHELL basename" "fish" \
   "$(PATH="$_char_no_ps_bin" SHELL=/usr/bin/fish _shell_name)"
 _assert_eq "char: shell-name defaults to bash" \
   "$(PATH="$_char_no_ps_bin" SHELL='' _shell_name)" "bash"
-
-# Kill completion: managed sessions only (behavioral, via the real snippet).
-_char_killcomp_init=$(_tmpdir)/ds-init-killcomp.bash
-DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" init bash >"$_char_killcomp_init"
-export MOCK_TMUX_LS=$'comp-a\ncomp-b\ncomp-c'
-export MOCK_DS_MANAGED=" comp-a comp-c"
-_char_killcomp_out=$(
-  PATH="$MOCK_BIN:$PATH" bash -c '
-    source "$1"
-    COMP_WORDS=(ds -k "")
-    COMP_CWORD=2
-    _ds
-    printf "%s\n" "${COMPREPLY[@]}"
-  ' bash "$_char_killcomp_init"
-)
-_assert_contains "char: kill completion offers managed comp-a" "comp-a" "$_char_killcomp_out"
-_assert_contains "char: kill completion offers managed comp-c" "comp-c" "$_char_killcomp_out"
-_assert_not_contains "char: kill completion skips unmanaged comp-b" "comp-b" "$_char_killcomp_out"
-_char_init_bash=$(DS_SOURCED="" bash "$SCRIPT_DIR/../bin/ds" init bash)
-_assert_contains "char: bash completion filters on DS_MANAGED" \
-  'DS_MANAGED' "$_char_init_bash"
-_char_init_zsh=$(DS_SOURCED="" bash "$SCRIPT_DIR/../bin/ds" init zsh)
-_assert_contains "char: zsh completion filters on DS_MANAGED" \
-  'DS_MANAGED' "$_char_init_zsh"
 
 # Window-option detection must work on tmux without -q (3.6 rejects the
 # flag, which used to fail reconciliation and leave the marker unset).
@@ -9006,38 +9310,37 @@ export PATH="$_char_old_path"
 _assert_eq "create path runs ps once per process" \
   "1" "$(wc -l <"$_char_ps_log" | tr -d ' ')"
 _assert_contains "create path still wires login shell" \
-  "tmux set-option -t charnew default-command exec " "$(_tmux_log)"
+  "tmux set-option -t \$1 default-command exec " "$(_tmux_log)"
 
 echo ""
 echo "=== Managed-state options ==="
 
-# _do_list reads the managed marker from the batched query; only rows without
-# the option marker fall back to one env probe each.
+# Listing includes native and managed sessions and never probes ownership.
 export MOCK_TMUX_LS=$'o1\no2\nu1'
 export MOCK_DS_OPTION_MANAGED=" o1 o2"
 export MOCK_DS_MANAGED=""
 _reset_tmux_log
 _opt_list_out=$(_do_list)
 _assert_eq "option list exact output" \
-  $'o1: 3 windows (detached)\no2: 3 windows (detached)' "$_opt_list_out"
-_assert_eq "option list probes only non-option sessions" \
-  "2" "$(grep -c '^tmux ' <<<"$(_tmux_log)")"
+  $'o1: 3 windows (detached)\no2: 3 windows (detached)\nu1: 3 windows (detached)' "$_opt_list_out"
+_assert_eq "option list uses one call with native sessions" \
+  "1" "$(grep -c '^tmux ' <<<"$(_tmux_log)")"
 export MOCK_TMUX_LS=$'o1\no2'
 _reset_tmux_log
 _do_list >/dev/null
 _assert_eq "option list uses one tmux call when all rows carry the marker" \
   "1" "$(grep -c '^tmux ' <<<"$(_tmux_log)")"
 
-# Mixed legacy sessions fall back to one env probe each (same output).
+# Mixing legacy managed sessions into the inventory also requires no probes.
 export MOCK_TMUX_LS=$'o1\nl1\nu1'
 export MOCK_DS_OPTION_MANAGED=" o1"
 export MOCK_DS_MANAGED=" l1"
 _reset_tmux_log
 _opt_mixed_out=$(_do_list)
 _assert_eq "mixed list exact output" \
-  $'o1: 3 windows (detached)\nl1: 3 windows (detached)' "$_opt_mixed_out"
-_assert_eq "mixed list probes only legacy sessions" \
-  "3" "$(grep -c '^tmux ' <<<"$(_tmux_log)")"
+  $'o1: 3 windows (detached)\nl1: 3 windows (detached)\nu1: 3 windows (detached)' "$_opt_mixed_out"
+_assert_eq "mixed list uses one call with legacy sessions" \
+  "1" "$(grep -c '^tmux ' <<<"$(_tmux_log)")"
 
 # Single-session managed check: option first, env fallback.
 export MOCK_DS_OPTION_MANAGED=" osess"
@@ -9096,22 +9399,25 @@ _assert_contains "reconcile publishes @ds_shell" \
 _assert_contains "reconcile keeps env markers" \
   "tmux set-environment -t rsess DS_MANAGED 1" "$_opt_reconcile_log"
 
-# Killall over option-managed sessions: one list plus kills.
+# Killall probes for a local marker by ID, never a global option. Option-marked
+# sessions need no env fallback and only owned sessions are passed to the guard.
 export MOCK_TMUX_LS=$'k1\nk2\nk3'
 export MOCK_DS_OPTION_MANAGED=" k1 k3"
 export MOCK_DS_MANAGED=""
 _reset_tmux_log
 _opt_killall_out=$(_do_killall)
 _assert_eq "option killall messages" $'killed k1\nkilled k3' "$_opt_killall_out"
-# Paired asserts: the count (4) coincides with the pre-fix composition
-# (list + 3 probes + 0 kills vs list + 1 probe + 2 kills), so the
-# exact-messages assert above is the discriminator — keep both.
-_assert_eq "option killall uses one list plus kills" \
-  "4" "$(grep -c '^tmux ' <<<"$(_tmux_log)")"
+_opt_killall_log=$(_tmux_log)
+_assert_eq "option killall probes local options by session ID" \
+  $'tmux show-options -t $1 -qv @ds_managed\ntmux show-options -t $2 -qv @ds_managed\ntmux show-options -t $3 -qv @ds_managed' \
+  "$(grep '^tmux show-options ' <<<"$_opt_killall_log")"
+_assert_eq "option killall uses env fallback only without a local option" \
+  "tmux show-environment -t \$2 DS_MANAGED" "$(grep '^tmux show-environment ' <<<"$_opt_killall_log")"
 
-# Save reads shell identities from the batched columns: one call.
+# Save takes one inventory, then reads local options and checks each lifetime.
 _opt_save_file=$(_tmpdir)/opt-save.txt
 printf 'pane\ts1\t1\n' >"$_opt_save_file"
+unset MOCK_TMUX_LS
 export MOCK_SESSIONS="s1 s2 s3"
 export MOCK_DS_OPTION_MANAGED=" s1 s2 s3"
 export MOCK_DS_MANAGED=""
@@ -9120,10 +9426,16 @@ _reset_tmux_log
 _do_resurrect_save "$_opt_save_file"
 _assert_eq "option save exact records" \
   $'pane\ts1\t1\nds-v1\ts1\tzsh\nds-v1\ts2\tzsh\nds-v1\ts3\tzsh' "$(cat "$_opt_save_file")"
-_assert_eq "option save uses one tmux call" \
-  "1" "$(grep -c '^tmux ' <<<"$(_tmux_log)")"
+_opt_save_log=$(_tmux_log)
+_assert_eq "option save takes one inventory" \
+  "1" "$(grep -c '^tmux -u list-sessions -F ' <<<"$_opt_save_log")"
+_assert_eq "option save reads local ownership and shell by session ID" \
+  "6" "$(grep -c '^tmux show-options -t \$[123] -qv @ds_' <<<"$_opt_save_log")"
+_assert_eq "option save rechecks the selected session IDs" \
+  "3" "$(grep -c '^tmux -u display-message -p -t \$[123] ' <<<"$_opt_save_log")"
+_assert_not_contains "option save does not need legacy env probes" "show-environment" "$_opt_save_log"
 
-# Mixed save: option rows need no probe, legacy rows probe env directly.
+# Mixed save falls back to env only when local options do not answer.
 printf 'pane\ts1\t1\n' >"$_opt_save_file"
 export MOCK_DS_OPTION_MANAGED=" s1"
 export MOCK_DS_MANAGED=" s2"
@@ -9131,40 +9443,10 @@ _reset_tmux_log
 _do_resurrect_save "$_opt_save_file"
 _assert_eq "mixed save exact records" \
   $'pane\ts1\t1\nds-v1\ts1\tzsh\nds-v1\ts2\tzsh' "$(cat "$_opt_save_file")"
-_assert_eq "mixed save probes only legacy sessions" \
-  "4" "$(grep -c '^tmux ' <<<"$(_tmux_log)")"
+_assert_eq "mixed save probes the env by ID only for missing local options" \
+  $'tmux show-environment -t $2 DS_MANAGED\ntmux show-environment -t $2 DS_SHELL_NAME\ntmux show-environment -t $3 DS_MANAGED' \
+  "$(grep '^tmux show-environment ' <<<"$(_tmux_log)")"
 export MOCK_DS_SHELL_NAME="bash"
-
-# Completion over option-managed sessions (behavioral, bash).
-_opt_comp_init=$(_tmpdir)/ds-init-opt.bash
-DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" init bash >"$_opt_comp_init"
-export MOCK_TMUX_LS=$'cc-a\ncc-b\ncc-c'
-export MOCK_DS_OPTION_MANAGED=" cc-a cc-c"
-export MOCK_DS_MANAGED=""
-_opt_comp_out=$(
-  PATH="$MOCK_BIN:$PATH" bash -c '
-    source "$1"
-    COMP_WORDS=(ds -k "")
-    COMP_CWORD=2
-    _ds
-    printf "%s\n" "${COMPREPLY[@]}"
-  ' bash "$_opt_comp_init"
-)
-_assert_contains "option completion offers managed cc-a" "cc-a" "$_opt_comp_out"
-_assert_contains "option completion offers managed cc-c" "cc-c" "$_opt_comp_out"
-_assert_not_contains "option completion skips unmanaged cc-b" "cc-b" "$_opt_comp_out"
-
-# Generated snippets filter on the option column and keep the env fallback.
-_opt_init_bash=$(DS_SOURCED="" bash "$SCRIPT_DIR/../bin/ds" init bash)
-_assert_contains "bash completion queries @ds_managed" \
-  '#{@ds_managed}' "$_opt_init_bash"
-_assert_contains "bash completion keeps env fallback" \
-  'elif tmux show-environment' "$_opt_init_bash"
-_opt_init_zsh=$(DS_SOURCED="" bash "$SCRIPT_DIR/../bin/ds" init zsh)
-_assert_contains "zsh completion queries @ds_managed" \
-  '#{@ds_managed}' "$_opt_init_zsh"
-_assert_contains "zsh completion keeps env fallback" \
-  'elif tmux show-environment' "$_opt_init_zsh"
 
 echo ""
 echo "=== Resurrect restore batching ==="
@@ -9185,10 +9467,9 @@ _assert_contains "restore publishes valid marker under tmux 3.6 display-message"
   "tmux set-option -t \$7 @ds_status_labels_version 1:\$7" "$(_tmux_log)"
 unset MOCK_TMUX_36_DISPLAY_EMPTY MOCK_TMUX_SESSION_ID
 
-# Records already reconciled for the recorded shell are skipped, so repeat
-# restores cost one batched query plus the completion marker.
-export MOCK_TMUX_SESSION_ID="\$3"
-export MOCK_DS_STATUS_LABELS_MARKER="1:\$3"
+# Records already reconciled for the recorded shell are skipped after a local
+# shell check. Unknown names never result in a tmux lookup or edit.
+export MOCK_TMUX_SESSION_ROWS=$'sk1\t$3\t1:$3\nsk2\t$4\t1:$4'
 export MOCK_DS_SHELL_NAME="bash"
 export MOCK_SESSIONS="sk1 sk2"
 export MOCK_DS_MANAGED=""
@@ -9199,15 +9480,16 @@ printf 'ds-v1\tsk1\tbash\nds-v1\tsk2\tbash\nds-v1\tghost\tbash\n' \
 _reset_tmux_log
 _do_resurrect_restore "$_opt_skip_file"
 _opt_skip_log=$(_tmux_log)
-_assert_contains "restore skip still lists sessions once" \
-  "tmux list-sessions -F" "$_opt_skip_log"
+_assert_eq "restore skip takes one inventory" \
+  "1" "$(grep -c '^tmux -u list-sessions -F ' <<<"$_opt_skip_log")"
 _assert_not_contains "restore skip reconciles nothing" \
-  "set-environment -t sk" "$_opt_skip_log"
+  "set-environment" "$_opt_skip_log"
+_assert_eq "restore skip reads local shell for matched IDs only" \
+  $'tmux show-options -t $3 -qv @ds_shell\ntmux show-options -t $4 -qv @ds_shell' \
+  "$(grep '^tmux show-options ' <<<"$_opt_skip_log")"
 _assert_contains "restore skip still marks server restore complete" \
-  "tmux set-option -g @ds_resurrect_restored_at" "$_opt_skip_log"
-_assert_eq "skipped restore uses three calls" \
-  "3" "$(grep -c '^tmux ' <<<"$_opt_skip_log")"
-unset MOCK_DS_STATUS_LABELS_MARKER MOCK_TMUX_SESSION_ID
+  "$_resurrect_guard set-option -g @ds_resurrect_restored_at 1234567890" "$_opt_skip_log"
+unset MOCK_TMUX_SESSION_ROWS
 
 # A record whose shell differs from the session's is reconciled, not skipped.
 export MOCK_TMUX_SESSION_ID="\$3"
@@ -9221,7 +9503,7 @@ printf 'ds-v1\tsk1\tzsh\n' >"$_opt_shell_file"
 _reset_tmux_log
 _do_resurrect_restore "$_opt_shell_file"
 _assert_contains "restore shell mismatch reconciles" \
-  "tmux set-environment -t sk1 DS_SHELL_NAME zsh" "$(_tmux_log)"
+  "tmux set-environment -t \$3 DS_SHELL_NAME zsh" "$(_tmux_log)"
 unset MOCK_DS_STATUS_LABELS_MARKER MOCK_TMUX_SESSION_ID
 export MOCK_DS_SHELL_NAME="bash"
 

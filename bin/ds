@@ -2,8 +2,8 @@
 # ds — connect to (or create) a tmux dev session, locally or on a remote host.
 #
 # Usage: ds [session] [@host]          create or attach to a session
-#        ds -l [@host]                 list active ds sessions
-#        ds -k [session] [@host]       kill a ds session (defaults to current)
+#        ds -l [@host]                 list all sessions on the selected tmux server
+#        ds -k [session] [@host]       kill a tmux session (defaults to current)
 #        ds --killall [@host]          kill all ds sessions
 #        ds --share [session]          share a session (defaults to current)
 #        ds --unshare [session]        stop sharing (defaults to current)
@@ -78,6 +78,7 @@ fi
 ACTION="session"
 PROFILE=""
 SESSION=""
+TARGET_LITERAL=0
 CONNECT_OVERRIDE=""
 HOST=""
 HOST_SEEN=""
@@ -102,20 +103,26 @@ _DS_CONNECT_CONFIG_GLOB='connect*.conf'
 _DS_PROFILE_CONFIG_GLOB='profile*.conf'
 _DS_PROFILE_SCRIPT_GLOB='profile-*.sh'
 _DS_SHARE_BACKEND_GLOB='share-*.sh'
+_DS_BARE_SESSION_RE='^[A-Za-z0-9_-]+$'
 _DS_HOST_LABEL_FORMAT='#{?@hostname_alias,#{@hostname_alias},#{host_short}}'
 _DS_HOST_LABEL_SEPARATOR=':'
 _DS_PANE_BORDER_HOOK='after-new-window[99]'
 # Bump when DS-owned label setup changes. Session-local user changes remain
 # authoritative until then instead of being rewritten on every attachment.
 _DS_STATUS_LABELS_VERSION='1'
+_DS_TMUX_GENERATION_FORMAT='#{pid}:#{start_time}'
+_DS_TMUX_IDENTITY_FORMAT="$_DS_TMUX_GENERATION_FORMAT:#{session_id}"
+_DS_TMUX_SESSION_FORMAT="$_DS_TMUX_IDENTITY_FORMAT"$'\t'
+_DS_TMUX_SESSION_FORMAT+="#{==:#{@ds_status_labels_version},$_DS_STATUS_LABELS_VERSION:#{session_id}}"$'\t'
+_DS_TMUX_SESSION_FORMAT+=$'#{session_windows} windows (#{?session_attached,attached,detached})\t#{session_name}'
 # Connect plugins write the attach-next handoff just before connecting, so an
 # older one is a leftover that must not take over some later, unrelated shell.
 _DS_HANDOFF_TTL_MINUTES=5
 
 _usage() {
   echo "Usage: ds [session] [@host]          create or attach to a session"
-  echo "       ds -l [@host]                 list active ds sessions"
-  echo "       ds -k [session] [@host]       kill a ds session (defaults to current)"
+  echo "       ds -l [@host]                 list all sessions on the selected tmux server"
+  echo "       ds -k [session] [@host]       kill a tmux session (defaults to current)"
   echo "       ds --killall [@host]          kill all ds sessions"
   echo "       ds --share [session]          share a session (defaults to current)"
   echo "       ds --unshare [session]        stop sharing (defaults to current)"
@@ -129,12 +136,13 @@ _usage() {
   echo "  -L, --forward LOCAL:REMOTE   forward local port to remote (repeatable, ssh -L shorthand)"
   echo "  -R, --reverse REMOTE:LOCAL   forward remote port to local (repeatable, ssh -R shorthand)"
   echo "  --share-via BACKEND    share backend to use (e.g. upterm)"
-  echo "  --no-attach            create session without attaching"
+  echo "  --target NAME         attach to or kill an existing session by literal name"
+  echo "  --no-attach            prepare session without attaching"
   echo ""
   echo "Sessions can be a profile name (dev), profile-instance (dev-work),"
   echo "or any arbitrary name (myproject). Arbitrary names use the default"
   echo "ds profile (plain tmux). Default session is 'ds'."
-  echo "Session names may contain only letters, digits, dash and underscore."
+  echo "Bare session names may contain only letters, digits, dash and underscore."
   echo ""
   echo "Examples:"
   echo "  ds                     start or attach to default 'ds' session"
@@ -404,9 +412,9 @@ _profile_ds() {
 # Data profiles (profile*.conf rows) are realized as _profile_<name> wrappers
 # around this, so they flow through the normal profile pipeline unchanged.
 _profile_run_command() {
-  local session="$1" window="$2" command="$3"
-  [[ -n "$window" ]] && tmux rename-window -t "$session:1" "$window"
-  [[ -n "$command" ]] && tmux send-keys -t "$session:1" "$command" C-m
+  local session="${DS_PROFILE_TARGET:-$1}" window="$2" command="$3"
+  [[ -n "$window" ]] && _tmux_edit rename-window -t "$session:1" "$window"
+  [[ -n "$command" ]] && _tmux_edit send-keys -t "$session:1" "$command" C-m
   # Never propagate the falsy result of an empty-command guard: a profile that
   # only renames the window must still report success to set -e callers.
   return 0
@@ -499,6 +507,9 @@ _state_file_prefix() {
 #   _share_current_session     print name of shared session
 #   _share_load_config         load backend-specific config
 #   _share_obviously_inactive  optional cheap predicate for read-only listing
+#   _share_current_record       optional <identity><TAB><name> for list
+#   _share_stop_target <name> <identity> <command...>  optional locked cleanup and kill
+# _share_start may also receive the selected tmux identity as a second argument.
 
 _write_share_info() {
   local content="$1"
@@ -543,19 +554,95 @@ _share_reset_stubs() {
   _share_current_session() { :; }
   _share_load_config() { :; }
   _share_obviously_inactive() { return 1; }
+  unset -f _share_current_record _share_stop_target
 }
 
 # --- Tmux helpers ---
 
-# Attach to an existing tmux session, or switch to it if already inside tmux.
-# No exec — returns after tmux detaches so the calling shell can exit cleanly.
-# Uses = prefix for exact session name matching.
+# Attach by ID on the resolved server instance, or switch if already in tmux.
 _attach() {
-  local session="$1"
   if [[ -n "${TMUX:-}" ]]; then
-    tmux switch-client -t "=$session"
+    _tmux_on_session "$1" switch-client
   else
-    tmux attach -t "=$session"
+    _tmux_on_session "$1" attach-session
+  fi
+}
+
+# Force UTF-8 even on LANG=C, where tmux otherwise mangles names and the
+# tab separators. Keep the opaque name last and never parse the display list.
+_tmux_sessions() {
+  tmux -u list-sessions -F "$_DS_TMUX_SESSION_FORMAT" 2>/dev/null
+}
+
+_tmux_valid_identity() {
+  [[ "$1" =~ ^[0-9]+:[0-9]+:\$[0-9]+$ ]]
+}
+
+# Compare literal names in Bash instead of letting tmux interpret targets.
+# An empty name is valid on newer tmux, but a row never has an empty ID.
+_tmux_find_session() {
+  local want="$1" rows="$2" row name
+  while IFS= read -r row; do
+    [[ "$row" == *$'\t'* ]] || continue
+    name="${row##*$'\t'}"
+    # [[ == ]] honors inherited nocasematch, even with a quoted operand.
+    if [ "$want" = "$name" ]; then
+      printf '%s\n' "$row"
+      return
+    fi
+  done <<<"$rows"
+  return 1
+}
+
+_tmux_session_identity() {
+  local row
+  row=$(tmux -u display-message -p -t "$1" "$_DS_TMUX_IDENTITY_FORMAT" 2>/dev/null) || return 1
+  _tmux_valid_identity "$row" && [[ "${row##*:}" == "$1" ]] || return 1
+  printf '%s\n' "$row"
+}
+
+_tmux_generation() {
+  local generation
+  generation=$(tmux display-message -p "$_DS_TMUX_GENERATION_FORMAT") || return 1
+  [[ "$generation" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  printf '%s\n' "$generation"
+}
+
+# IDs survive rename, but restart can recycle them on the very same socket.
+# Check generation and ID in the command queue that performs the operation.
+_tmux_on_session() {
+  local identity="$1" verb="$2" id="${1##*:}"
+  _tmux_guard "$identity" "$verb" -t "$id"
+}
+
+# Quote a tmux command as argv, so a profile command or user status format
+# stays one argument when the server parses the guarded command string.
+_tmux_guard() {
+  local identity="$1" format="$_DS_TMUX_GENERATION_FORMAT" command="" sep="" arg
+  local -a args=(if-shell -F)
+  shift
+  if _tmux_valid_identity "$identity"; then
+    format="$_DS_TMUX_IDENTITY_FORMAT"
+    args+=(-t "${identity##*:}")
+  elif [[ ! "$identity" =~ ^[0-9]+:[0-9]+$ ]]; then
+    return 1
+  fi
+  for arg; do
+    if [[ ! "$arg" =~ ^[a-zA-Z0-9_@.:+-]+$ ]]; then
+      arg=$(_posix_shell_literal "$arg")
+    fi
+    command+="$sep$arg"
+    sep=" "
+  done
+  tmux "${args[@]}" "#{==:$format,$identity}" \
+    "$command" "run-shell 'exit 1'"
+}
+
+_tmux_edit() {
+  if [[ -n "${_ds_edit_identity:-}" ]]; then
+    _tmux_guard "$_ds_edit_identity" "$@"
+  else
+    tmux "$@"
   fi
 }
 
@@ -660,7 +747,7 @@ _set_status_labels() {
       status_left=""
       rc=1
     fi
-    tmux set-option -t "$session" status-left \
+    _tmux_edit set-option -t "$session" status-left \
       "$(_status_left_with_host "$status_left")" || rc=1
   fi
 
@@ -670,7 +757,7 @@ _set_status_labels() {
   fi
   pane_border_cleaned="$(_pane_border_without_host "$pane_border")"
   if [[ "$pane_border" != "$pane_border_cleaned" ]]; then
-    tmux set-hook -t "$session" "$_DS_PANE_BORDER_HOOK" \
+    _tmux_edit set-hook -t "$session" "$_DS_PANE_BORDER_HOOK" \
       "set-window-option pane-border-format $(_tmux_command_quote "$pane_border_cleaned")" || rc=1
     if ! windows=$(tmux list-windows -t "$session" -F '#{window_id}' 2>/dev/null); then
       windows=""
@@ -689,7 +776,7 @@ _set_status_labels() {
       elif [[ "$option_rc" -ne 1 ]]; then
         rc=1
       fi
-      tmux set-window-option -t "$window" pane-border-format "$pane_border_cleaned" || rc=1
+      _tmux_edit set-window-option -t "$window" pane-border-format "$pane_border_cleaned" || rc=1
     done <<<"$windows"
   fi
 
@@ -697,8 +784,9 @@ _set_status_labels() {
 }
 
 _session_shell_name_from_env() {
-  local session="$1" value
-  value=$(tmux show-environment -t "=$session" DS_SHELL_NAME 2>/dev/null) ||
+  local target="=$1" value
+  [[ "$1" == \$* ]] && target="$1"
+  value=$(tmux show-environment -t "$target" DS_SHELL_NAME 2>/dev/null) ||
     return 1
   [[ "$value" == DS_SHELL_NAME=* ]] || return 1
   value="${value#DS_SHELL_NAME=}"
@@ -719,27 +807,27 @@ _session_shell_name() {
 }
 
 _session_is_managed() {
-  local marker
-  # Option first (single batched column in list/kill/save paths); the env
-  # probe covers sessions last marked by older ds.
+  local marker target="=$1"
+  [[ "$1" == \$* ]] && target="$1"
+  # No -A: an inherited global marker must not grant ownership.
   marker=$(tmux show-options -t "$1" -qv @ds_managed 2>/dev/null) || marker=""
   [[ -n "$marker" ]] && return 0
-  tmux show-environment -t "=$1" DS_MANAGED 2>/dev/null |
+  tmux show-environment -t "$target" DS_MANAGED 2>/dev/null |
     grep -q '^DS_MANAGED='
 }
 
 _reconcile_ds_session() {
-  local session="$1" session_id="$2" shell="$3"
+  local session="$1" session_id="$2" shell="$3" _ds_edit_identity="${4:-}"
 
   [[ "$shell" =~ ^[A-Za-z0-9._+-]+$ ]] || return 1
-  tmux set-environment -t "$session" DS_MANAGED 1 || return 1
-  tmux set-environment -t "$session" DS_SHELL_NAME "$shell" || return 1
-  tmux set-option -t "$session" @ds_managed 1 || return 1
-  tmux set-option -t "$session" @ds_shell "$shell" || return 1
-  tmux set-option -t "$session" default-command \
+  _tmux_edit set-environment -t "$session" DS_MANAGED 1 || return 1
+  _tmux_edit set-environment -t "$session" DS_SHELL_NAME "$shell" || return 1
+  _tmux_edit set-option -t "$session" @ds_managed 1 || return 1
+  _tmux_edit set-option -t "$session" @ds_shell "$shell" || return 1
+  _tmux_edit set-option -t "$session" default-command \
     "$(_shell_login_cmd_for "$shell")" || return 1
   _set_status_labels "$session" || return 1
-  tmux set-option -t "$session_id" @ds_status_labels_version \
+  _tmux_edit set-option -t "$session_id" @ds_status_labels_version \
     "$_DS_STATUS_LABELS_VERSION:$session_id"
 }
 
@@ -828,13 +916,13 @@ _wait_for_resurrect_restore() {
 }
 
 _do_resurrect_begin() {
-  local server_start
-  server_start=$(tmux display-message -p '#{start_time}') || return 1
-  tmux set-option -g @ds_resurrect_restoring_at "$server_start"
+  local generation
+  generation=$(_tmux_generation) || return 1
+  _tmux_guard "$generation" set-option -g @ds_resurrect_restoring_at "${generation##*:}"
 }
 
 _do_resurrect_save() {
-  local file="$1" chmod_file records="" session shell
+  local file="$1" chmod_file records="" rows identity marker info session shell id
 
   [[ -f "$file" && ! -L "$file" ]] || {
     printf 'ds: resurrect snapshot not found or not a regular file: %s\n' "$file" >&2
@@ -846,22 +934,24 @@ _do_resurrect_save() {
     printf 'ds: cannot secure resurrect snapshot: %s\n' "$file" >&2
     return 1
   }
-  while IFS=$'\t' read -r session managed shell; do
-    [[ -n "$session" && "$session" != *$'\t'* ]] || continue
-    if [[ -z "$managed" || ! "$shell" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-      # Legacy sessions predate @ds_managed/@ds_shell: probe env directly
-      # (the batched columns already ruled out the option path).
-      tmux show-environment -t "=$session" DS_MANAGED 2>/dev/null | grep -q '^DS_MANAGED=' || continue
-      shell=$(_session_shell_name_from_env "$session") || continue
-    fi
+  rows=$(_tmux_sessions) || rows=""
+  while IFS=$'\t' read -r identity marker info session; do
+    [[ -n "$session" ]] || continue
+    _tmux_valid_identity "$identity" || continue
+    id="${identity##*:}"
+    # Saved records confer ownership on restore. Never infer it from an
+    # inherited format value, and reject an ID recycled during the snapshot.
+    _session_is_managed "$id" || continue
+    shell=$(_session_shell_name "$id") || continue
+    [[ "$(_tmux_session_identity "$id")" == "$identity" ]] || continue
     printf -v records '%sds-v1\t%s\t%s\n' "$records" "$session" "$shell"
-  done < <(tmux list-sessions -F $'#{session_name}\t#{@ds_managed}\t#{@ds_shell}' 2>/dev/null)
+  done <<<"$rows"
 
   [[ -z "$records" ]] || printf '%s' "$records" >>"$file"
 }
 
 _do_resurrect_restore() {
-  local file="${1:-}" kind session shell extra session_id server_start
+  local file="${1:-}" kind session shell extra session_id generation rows row identity marker
   if [[ -z "$file" ]]; then
     file=$(_resurrect_dir) || {
       printf 'ds: cannot resolve the resurrect snapshot directory\n' >&2
@@ -874,37 +964,27 @@ _do_resurrect_restore() {
     return 1
   }
 
-  # One batched query replaces per-record has-session + display-message.
-  # The old display-message used a `=session` target, which answers empty
-  # with rc 0 on tmux 3.6 and invalidated every published marker. Exact
-  # matching happens in bash instead, with `=` semantics.
-  local -A _restore_ids=() _restore_markers=() _restore_shells=()
-  local sessions qname qid qmarker qshell
-  sessions=$(tmux list-sessions -F $'#{session_name}\t#{session_id}\t#{@ds_status_labels_version}\t#{@ds_shell}' \
-    2>/dev/null) || sessions=""
-  while IFS=$'\t' read -r qname qid qmarker qshell; do
-    [[ -n "$qname" ]] || continue
-    _restore_ids["$qname"]="$qid"
-    _restore_markers["$qname"]="$qmarker"
-    _restore_shells["$qname"]="$qshell"
-  done <<<"$sessions"
+  generation=$(_tmux_generation) || return 1
+  rows=$(_tmux_sessions) || rows=""
 
   while IFS=$'\t' read -r kind session shell extra; do
     [[ "$kind" == "ds-v1" && -n "$session" && -z "$extra" ]] || continue
     [[ "$session" != *$'\n'* && "$shell" =~ ^[A-Za-z0-9._+-]+$ ]] || continue
-    session_id="${_restore_ids[$session]:-}"
-    [[ -n "$session_id" ]] || continue
+    row=$(_tmux_find_session "$session" "$rows") || continue
+    IFS=$'\t' read -r identity marker _ <<<"$row"
+    _tmux_valid_identity "$identity" || continue
+    [[ "${identity%:*}" == "$generation" ]] || continue
+    session_id="${identity##*:}"
     # Skip records already reconciled for this shell, matching the attach
     # path, which leaves marked sessions (and local overrides) alone.
-    if [[ "${_restore_markers[$session]:-}" == "$_DS_STATUS_LABELS_VERSION:$session_id" &&
-      "${_restore_shells[$session]:-}" == "$shell" ]]; then
+    if [[ "$marker" == 1 && "$(_session_shell_name "$session_id")" == "$shell" ]]; then
       continue
     fi
-    _reconcile_ds_session "$session" "$session_id" "$shell" || continue
+    _reconcile_ds_session "$session_id" "$session_id" "$shell" "$identity" || continue
   done <"$file"
 
-  server_start=$(tmux display-message -p '#{start_time}') || return 1
-  tmux set-option -g @ds_resurrect_restored_at "$server_start"
+  # An old hook must not release startup on a replacement server.
+  _tmux_guard "$generation" set-option -g @ds_resurrect_restored_at "${generation##*:}"
 }
 
 _session_option_set() {
@@ -932,7 +1012,7 @@ _window_option_set() {
 # Resolve the current tmux session name, or error if not inside tmux.
 _current_session() {
   if [[ -n "${TMUX:-}" ]]; then
-    tmux display-message -p '#{session_name}'
+    tmux -u display-message -p '#{session_name}'
   else
     echo "ds: session name required (not inside tmux)" >&2
     exit 1
@@ -943,7 +1023,7 @@ _current_session() {
 # unshare).  Defaults to current tmux session if no session specified.
 # Errors if remote (@host) without an explicit session name.
 _resolve_session_target() {
-  if [[ -n "$SESSION" ]]; then
+  if [[ -n "$SESSION" || "$TARGET_LITERAL" == 1 ]]; then
     return
   fi
   if [[ -n "$HOST" ]]; then
@@ -953,14 +1033,10 @@ _resolve_session_target() {
   SESSION=$(_current_session) || exit 1
 }
 
-# Session names become tmux session names, and tmux silently rewrites ':' and
-# '.' to '_' at creation. ds addresses sessions by exact (=) match, so a name
-# outside the safe set would create a session ds can never re-find, attach,
-# or kill. Reject such names at parse time instead. Names resolved from an
-# existing tmux session (_resolve_session_target) intentionally bypass this:
-# they already exist and must remain operable.
+# Keep the bare/profile grammar stable across tmux releases. Literal targets
+# bypass it because they must already exist and never run a profile.
 _validate_session_name() {
-  [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]]
+  [[ "$1" =~ $_DS_BARE_SESSION_RE ]]
 }
 
 # Resolve PROFILE from SESSION for session creation.
@@ -990,138 +1066,124 @@ _resolve_profile() {
 # --- Actions ---
 
 _do_list() {
-  local shared_session=""
+  local share="" shared_identity="" shared_session="" rows identity marker info name
   if ! _share_obviously_inactive && _share_running; then
-    shared_session=$(_share_current_session)
+    if declare -F _share_current_record >/dev/null; then
+      share=$(_share_current_record) || share=""
+      if [[ "$share" == *$'\t'* ]]; then
+        shared_identity="${share%%$'\t'*}"
+        shared_session="${share#*$'\t'}"
+      fi
+    else
+      shared_session=$(_share_current_session) || shared_session=""
+    fi
   fi
-  # Fetch name + window/attach info + managed marker for every session in
-  # ONE call. Re-running `tmux ls` per session (to look up that session's
-  # info) made listing O(n^2) in tmux subprocesses; one combined query is
-  # O(n) and reads the same fields. Sessions last marked by older ds
-  # predate @ds_managed and fall back to one env probe each.
-  local all_sessions
-  all_sessions=$(tmux ls -F $'#{session_name}\t#{session_windows} windows (#{?session_attached,attached,detached})\t#{@ds_managed}' 2>/dev/null) || true
-  [[ -z "$all_sessions" ]] && {
-    echo "(no active ds sessions)"
+  rows=$(_tmux_sessions) || rows=""
+  if [[ -z "$rows" ]]; then
+    echo "(no active tmux sessions)"
     return
-  }
-  local output=""
-  local name info managed
-  while IFS=$'\t' read -r name info managed; do
-    [[ -n "$name" ]] || continue
-    if [[ -z "$managed" ]]; then
-      tmux show-environment -t "=$name" DS_MANAGED 2>/dev/null | grep -q '^DS_MANAGED=' || continue
-    fi
-    local line="$name: $info"
-    if [[ "$name" == "$shared_session" ]]; then
-      line="$line [shared]"
-    fi
-    output+="$line"$'\n'
-  done <<<"$all_sessions"
-  if [[ -z "$output" ]]; then
-    echo "(no active ds sessions)"
-  else
-    printf '%s' "$output"
   fi
+  while IFS=$'\t' read -r identity marker info name; do
+    _tmux_valid_identity "$identity" || continue
+    if [[ "$identity" == "$shared_identity" ||
+      (-z "$shared_identity" && -n "$shared_session" && "$name" == "$shared_session") ]]; then
+      info="$info [shared]"
+    fi
+    printf '%s: %s\n' "$name" "$info"
+  done <<<"$rows"
+}
+
+_kill_target() {
+  local name="$1" identity="$2"
+  local -a command=(_tmux_on_session "$identity" kill-session)
+  if declare -F _share_stop_target >/dev/null; then
+    # Keep the backend lock through the kill. Otherwise a new share can
+    # start after cleanup but before the session actually disappears.
+    command=(_share_stop_target "$name" "$identity" "${command[@]}")
+  fi
+  if "${command[@]}"; then
+    printf 'killed %s\n' "$name"
+    return
+  fi
+  printf "ds: could not kill '%s' on the selected tmux server\n" "$name" >&2
+  return 1
 }
 
 _do_kill() {
-  local shared_session
-  if tmux has-session -t "=$SESSION" 2>/dev/null; then
-    shared_session=$(_share_current_session)
-    if [[ "$shared_session" == "$SESSION" ]]; then
-      _share_stop "$SESSION" || true
-    fi
-    tmux kill-session -t "=$SESSION"
-    echo "killed $SESSION"
+  local rows row="" identity marker info name
+  if [[ -z "$SESSION" && "$TARGET_LITERAL" != 1 ]]; then
+    [[ -n "${TMUX:-}" ]] || {
+      echo "ds: session name required (not inside tmux)" >&2
+      return 1
+    }
+    row=$(tmux -u display-message -p "$_DS_TMUX_SESSION_FORMAT") || return
   else
-    echo "ds: no session '$SESSION' — active sessions:" >&2
-    _do_list >&2
-    exit 1
+    rows=$(_tmux_sessions) || rows=""
+    row=$(_tmux_find_session "$SESSION" "$rows") || row=""
   fi
+  IFS=$'\t' read -r identity marker info name <<<"$row"
+  if ! _tmux_valid_identity "$identity"; then
+    printf "ds: no session '%s' — active sessions:\n" "$SESSION" >&2
+    _do_list >&2
+    return 1
+  fi
+  _kill_target "$name" "$identity"
 }
 
 _do_killall() {
-  local shared_session
-  shared_session=$(_share_current_session)
-  if [[ -n "$shared_session" ]]; then
-    _share_stop "$shared_session" || true
-  fi
-
-  local all_sessions
-  all_sessions=$(tmux ls -F $'#{session_name}\t#{@ds_managed}' 2>/dev/null) || true
-  [[ -z "$all_sessions" ]] && {
-    echo "(no active ds sessions)"
-    return
-  }
-  local found=0
-  while IFS=$'\t' read -r s managed; do
-    if [[ -z "$managed" ]]; then
-      # Legacy sessions predate @ds_managed; probe env as fallback.
-      tmux show-environment -t "=$s" DS_MANAGED 2>/dev/null | grep -q '^DS_MANAGED=' || continue
-    fi
-    tmux kill-session -t "=$s"
-    echo "killed $s"
+  local rows identity marker info name found=0 status=0
+  rows=$(_tmux_sessions) || rows=""
+  while IFS=$'\t' read -r identity marker info name; do
+    _tmux_valid_identity "$identity" || continue
+    _session_is_managed "${identity##*:}" || continue
     found=1
-  done <<<"$all_sessions"
+    _kill_target "$name" "$identity" || status=1
+  done <<<"$rows"
   if [[ "$found" -eq 0 ]]; then
     echo "(no active ds sessions)"
   fi
+  return "$status"
 }
 
 _do_share() {
-  if ! tmux has-session -t "=$SESSION" 2>/dev/null; then
+  local rows row identity
+  rows=$(_tmux_sessions) || rows=""
+  row=$(_tmux_find_session "$SESSION" "$rows") || row=""
+  identity="${row%%$'\t'*}"
+  if ! _tmux_valid_identity "$identity"; then
     echo "ds: no session '$SESSION' to share — active sessions:" >&2
     _do_list >&2
     exit 1
   fi
 
-  _share_start "$SESSION"
+  _share_start "$SESSION" "$identity"
 }
 
 _do_unshare() {
   _share_stop "$SESSION"
 }
 
-_do_session_prepare() {
-  local startup_restore="$1" sessions="$2"
-  local marker name session_id
-  while IFS=$'\t' read -r name session_id marker; do
-    [[ "$name" == "$SESSION" ]] && break
-    session_id=""
-  done <<<"$sessions"
-
-  # A second cold-start caller must not create another placeholder while
-  # continuum is restoring the server started by the first caller.
-  if [[ -z "$session_id" && -n "$sessions" && "$startup_restore" == "1" ]]; then
-    local server_start
-    server_start=$(tmux display-message -p '#{start_time}') || server_start=""
-    [[ -z "$server_start" ]] || _wait_for_resurrect_restore "$server_start" || true
-    sessions=$(tmux list-sessions -F $'#{session_name}\t#{session_id}\t#{@ds_status_labels_version}' \
-      2>/dev/null) || sessions=""
-    while IFS=$'\t' read -r name session_id marker; do
-      [[ "$name" == "$SESSION" ]] && break
-      session_id=""
-    done <<<"$sessions"
+_prepare_existing() {
+  local marker="$1" id="${target_identity##*:}" shell
+  # Native ownership means leaving both session options and linked windows
+  # alone. A managed session can still reconcile an older labels version.
+  if [[ "$marker" != 1 ]] && _session_is_managed "$id"; then
+    [[ "$(_tmux_session_identity "$id")" == "$target_identity" ]] || return 1
+    shell=$(_session_shell_name "$id") || shell="$(_shell_name)"
+    _reconcile_ds_session "$id" "$id" "$shell" "$target_identity" || true
   fi
+  if [[ -n "${DS_SHARE_VIA:-}" ]]; then
+    _share_start "$SESSION" "$target_identity"
+  fi
+}
 
-  if [[ -n "$session_id" ]]; then
-    if [[ -n "$session_id" && "$marker" != "$_DS_STATUS_LABELS_VERSION:$session_id" ]]; then
-      if _session_is_managed "$SESSION"; then
-        local existing_shell
-        existing_shell=$(_session_shell_name "$SESSION") ||
-          existing_shell="$(_shell_name)"
-        # Publish the marker last: a failed setup stays unmarked and retries.
-        _reconcile_ds_session "$SESSION" "$session_id" "$existing_shell" || true
-      elif _set_status_labels "$SESSION"; then
-        # Preserve native tmux ownership when ds attaches by name.
-        tmux set-option -t "$session_id" @ds_status_labels_version \
-          "$_DS_STATUS_LABELS_VERSION:$session_id" || true
-      fi
-    fi
-    if [[ -n "${DS_SHARE_VIA:-}" ]]; then
-      _share_start "$SESSION"
-    fi
+_do_session_prepare() {
+  local startup_restore="$1" row="$2" identity marker session_id
+  if [[ -n "$row" ]]; then
+    IFS=$'\t' read -r identity marker _ <<<"$row"
+    _tmux_valid_identity "$identity" || return 1
+    target_identity="$identity"
+    _prepare_existing "$marker"
     return
   fi
 
@@ -1133,28 +1195,21 @@ _do_session_prepare() {
   # process-wide instead of re-running `ps` (2-5x per unwrapped create).
   DS_SHELL_NAME="$shell_name"
   shell_cmd="$(_shell_login_cmd)"
-  # Capture stderr with stdout: tmux session ids are `$N`, so anything else
-  # is a failed create. A lost create race then degrades to an attach
-  # silently; only a genuine failure replays tmux's error.
-  local create_out
-  create_out=$(tmux new-session -d -s "$SESSION" -P -F '#{session_id}' "$shell_cmd" 2>&1) || true
-  if [[ "$create_out" =~ ^\$[0-9]+$ ]]; then
-    session_id="$create_out"
+  # Only the process whose create succeeded owns bootstrap. Finding the
+  # name after a failure is enough to attach, never enough to initialize it.
+  local create_out sessions
+  if create_out=$(tmux new-session -d -s "$SESSION" -P -F "$_DS_TMUX_IDENTITY_FORMAT" "$shell_cmd" 2>&1) &&
+    _tmux_valid_identity "$create_out"; then
+    target_identity="$create_out"
+    session_id="${target_identity##*:}"
   else
-    # Our list snapshot may predate a concurrent creator (resurrect
-    # restore, a second ds past the lock): adopt the winner instead of
-    # dying, so a lost create race degrades to an attach.
-    sessions=$(tmux list-sessions -F $'#{session_name}\t#{session_id}\t#{@ds_status_labels_version}' \
-      2>/dev/null) || sessions=""
-    session_id=""
-    while IFS=$'\t' read -r name session_id marker; do
-      [[ "$name" == "$SESSION" ]] && break
-      session_id=""
-    done <<<"$sessions"
-    if [[ -z "$session_id" ]]; then
+    sessions=$(_tmux_sessions) || sessions=""
+    if ! row=$(_tmux_find_session "$SESSION" "$sessions"); then
       [[ -n "$create_out" ]] && printf '%s\n' "$create_out" >&2
       return 1
     fi
+    _do_session_prepare 0 "$row"
+    return
   fi
   if [[ "$startup_restore" == "detect" ]]; then
     startup_restore=0
@@ -1168,14 +1223,20 @@ _do_session_prepare() {
 
   # A restore hook marks saved ds sessions before this point. Keep their
   # restored layout intact; otherwise finish the fresh bootstrap normally.
-  if _session_is_managed "$SESSION"; then
+  [[ "$(_tmux_session_identity "$session_id")" == "$target_identity" ]] || {
+    printf "ds: session '%s' disappeared during setup\n" "$SESSION" >&2
+    return 1
+  }
+  if _session_is_managed "$session_id"; then
     return
   fi
 
-  _reconcile_ds_session "$SESSION" "$session_id" "$shell_name" || true
+  _reconcile_ds_session "$session_id" "$session_id" "$shell_name" "$target_identity" || true
+  [[ "$(_tmux_session_identity "$session_id")" == "$target_identity" ]] || return 1
+  local DS_PROFILE_TARGET="$session_id" _ds_edit_identity="$target_identity"
   "_profile_$PROFILE" "$SESSION"
   if [[ -n "${DS_SHARE_VIA:-}" ]]; then
-    _share_start "$SESSION"
+    _share_start "$SESSION" "$target_identity"
   fi
 }
 
@@ -1264,52 +1325,116 @@ _release_resurrect_startup_lock() {
 }
 
 _do_session_with_startup_lock() (
-  local lock server_start sessions startup_restore=detect
+  local lock server_start sessions row startup_restore=detect
   lock=$(_acquire_resurrect_startup_lock) || return 1
   trap '_release_resurrect_startup_lock "$lock" >/dev/null 2>&1 || true' EXIT
 
   # Requery after acquiring the host-scoped lock: another ds caller may
   # have created the bootstrap or completed restoration while we waited.
-  sessions=$(tmux list-sessions -F $'#{session_name}\t#{session_id}\t#{@ds_status_labels_version}' \
-    2>/dev/null) || sessions=""
+  sessions=$(_tmux_sessions) || sessions=""
   if [[ -n "$sessions" ]]; then
     startup_restore=0
     if _resurrect_restore_expected; then
       server_start=$(tmux display-message -p '#{start_time}') || server_start=""
       [[ -z "$server_start" ]] ||
         _wait_for_resurrect_restore "$server_start" || true
-      sessions=$(tmux list-sessions -F $'#{session_name}\t#{session_id}\t#{@ds_status_labels_version}' \
-        2>/dev/null) || sessions=""
+      sessions=$(_tmux_sessions) || sessions=""
     fi
   fi
-  _do_session_prepare "$startup_restore" "$sessions"
+  row=$(_tmux_find_session "$SESSION" "$sessions") || row=""
+  _do_session_prepare "$startup_restore" "$row" || return
+  # Do not hold startup coordination across an interactive attachment.
+  _release_resurrect_startup_lock "$lock" || return
+  trap - EXIT
+  [[ "$DS_NO_ATTACH" == 1 ]] || _attach "$target_identity"
 )
 
 _do_session() {
-  # One compatibility-safe query provides existence, identity, and the
-  # reconciliation marker without adding work per window on the warm path.
-  local coordinate=0 marker name session_id sessions
-  sessions=$(tmux list-sessions -F $'#{session_name}\t#{session_id}\t#{@ds_status_labels_version}' \
-    2>/dev/null) || sessions=""
-  while IFS=$'\t' read -r name session_id marker; do
-    [[ "$name" == "$SESSION" ]] && break
-    session_id=""
-  done <<<"$sessions"
-
-  if [[ -z "$session_id" ]]; then
-    coordinate=1
-  elif [[ "$marker" != "$_DS_STATUS_LABELS_VERSION:$session_id" ]] &&
-    _resurrect_restore_expected; then
-    coordinate=1
-  fi
-
-  if [[ "$coordinate" == "1" ]]; then
-    _do_session_with_startup_lock || return
+  local identity="" marker="" row sessions target_identity=""
+  sessions=$(_tmux_sessions) || sessions=""
+  row=$(_tmux_find_session "$SESSION" "$sessions") || row=""
+  if [[ "$TARGET_LITERAL" == 1 ]]; then
+    if [[ -z "$row" ]]; then
+      printf "ds: no session '%s' on the selected tmux server\n" "$SESSION" >&2
+      return 1
+    fi
   else
-    _do_session_prepare 0 "$sessions" || return
+    IFS=$'\t' read -r identity marker _ <<<"$row"
+    if [[ -z "$identity" ]] ||
+      { [[ "$marker" != 1 ]] && _resurrect_restore_expected; }; then
+      _do_session_with_startup_lock
+      return
+    fi
   fi
 
-  [[ "$DS_NO_ATTACH" == "1" ]] || _attach "$SESSION"
+  _do_session_prepare 0 "$row" || return
+  if [[ "$TARGET_LITERAL" == 1 && "$DS_NO_ATTACH" == 1 &&
+    "$(_tmux_session_identity "${target_identity##*:}")" != "$target_identity" ]]; then
+    printf "ds: session '%s' disappeared during setup\n" "$SESSION" >&2
+    return 1
+  fi
+  [[ "$DS_NO_ATTACH" == 1 ]] || _attach "$target_identity"
+}
+
+# Emit the shared inventory and literal-target context for Bash and Zsh.
+_emit_session_completion() {
+  printf '_ds_bare_session_re=%s\n' "$(_shell_literal "$_DS_BARE_SESSION_RE")"
+  cat <<'INIT_EOF'
+
+_ds_completion_sessions() {
+    local mode="$1" format='#{session_name}' row name managed
+    if [[ "$mode" == managed ]]; then
+        format+=$'\t''#{@ds_managed}'
+    fi
+    while IFS= read -r row; do
+        name="$row"
+        if [[ "$mode" == managed ]]; then
+            name="${row%$'\t'*}"
+            managed="${row##*$'\t'}"
+        fi
+        # Leading dashes and the hook commands are syntax in the bare parser.
+        if [[ "$mode" == literal ]]; then
+            [[ -n "$name" ]] || continue
+        else
+            [[ "$name" =~ $_ds_bare_session_re ]] || continue
+            case "$name" in -*) continue ;; init|resurrect) continue ;; esac
+        fi
+        if [[ "$mode" == managed && -z "$managed" ]]; then
+            command tmux show-environment -t "=$name" DS_MANAGED 2>/dev/null |
+                command grep -q '^DS_MANAGED=' || continue
+        fi
+        printf '%s\n' "$name"
+    done < <(command tmux -u list-sessions -F "$format" 2>/dev/null)
+}
+
+# Set the caller's target_mode and remote from the words before the cursor.
+# Consumed values are inert even when they look like options or hosts.
+_ds_completion_target_mode() {
+    local arg value_for=
+    target_mode=option
+    remote=0
+    for arg; do
+        if [[ -n "$value_for" ]]; then
+            [[ "$value_for" != --target ]] || target_mode=none
+            value_for=
+            continue
+        fi
+        case "$arg" in
+            --share-via) target_mode=none; value_for="$arg" ;;
+            --target|-c|--connect|-L|--forward|-R|--reverse) value_for="$arg" ;;
+            init|resurrect|-l|--list|--share|--unshare|--killall) target_mode=none ;;
+            @?*) remote=1 ;;
+            @|-*) ;;
+            *) target_mode=none ;;
+        esac
+    done
+    if [[ "$value_for" == --target ]]; then
+        if [[ "$target_mode" == option ]]; then target_mode=literal
+        else target_mode=blocked
+        fi
+    fi
+}
+INIT_EOF
 }
 
 _do_init() {
@@ -1374,15 +1499,115 @@ INIT_EOF
     fi
 fi
 
+INIT_EOF
+      _emit_session_completion
+      cat <<'INIT_EOF'
+
+# Bash COMP_WORDS also splits on Readline word breaks such as ':' and '='.
+# Rejoin adjacent fragments before deciding whether we're in a target slot.
+_ds_completion_bash_words() {
+    local line="${COMP_LINE:0:COMP_POINT}" part i literal quote
+    completed=()
+    raw=
+    for ((i = 0; i <= COMP_CWORD; i++)); do
+        if [[ "$line" == [[:blank:]]* ]]; then
+            if (( i > 0 )); then
+                _ds_completion_bash_unquote "$raw" no
+                completed+=("$literal")
+            fi
+            raw=
+            line="${line#"${line%%[![:blank:]]*}"}"
+        fi
+        part="${COMP_WORDS[i]:-}"
+        [[ "$line" == "$part"* ]] || part="$line"
+        raw+="$part"
+        line="${line#"$part"}"
+    done
+}
+
+# Interpret quoting without evaluating user input. A prefix Readline
+# leaves verbatim must not contain unquoted expansion or shell syntax.
+_ds_completion_bash_unquote() {
+    local rest="$1" strict="$2" char
+    literal=
+    quote=
+    while [[ -n "$rest" ]]; do
+        char="${rest:0:1}"
+        rest="${rest:1}"
+        case "$quote:$char" in
+            "':'"|'":"') quote=; continue ;;
+            "':"*) ;;
+            ":\\"|'"':\\)
+                if [[ "$quote" != '"' || "$rest" == [\"\\\$\`]* ]]; then
+                    char="${rest:0:1}"
+                    rest="${rest:1}"
+                fi ;;
+            ":'"|':"') quote="$char"; continue ;;
+            :[\$\`~\!\*\?\[\]\{\}\(\)\&\|\;\<\>\#]|'"':[\$\`\!])
+                [[ "$strict" == no ]] || return 1 ;;
+        esac
+        literal+="$char"
+    done
+}
+
+_ds_completion_bash_literal() {
+    local raw="$1" replacement="$2" literal quote keep close name suffix escaped tail
+    # Readline only replaces the current fragment. Keep a qualifier like
+    # 'foo:' in place and return only the suffix that completes it.
+    [[ "$raw" == *"$replacement" ]] || return
+    _ds_completion_bash_unquote "${raw:0:${#raw}-${#replacement}}" yes || return
+    keep="$literal"
+    close="$quote"
+    _ds_completion_bash_unquote "$raw" no
+    # Readline does not replace text past the cursor. Inside a target word,
+    # inserting a candidate would leave old text that could name another session.
+    tail="${COMP_LINE:COMP_POINT}"
+    [[ -z "$tail" || ("$tail" == [[:blank:]]* && -z "$quote" && "$raw" != *\\) ]] || return
+    # Filename quoting can interpret dollars or append a directory slash.
+    # Escape the result for the quote context that Readline leaves in place.
+    compopt -o noquote 2>/dev/null || :
+    while IFS= read -r name; do
+        [[ "$name" == "$literal"* ]] || continue
+        suffix="${name:${#keep}}"
+        case "$close" in
+            "'")
+                escaped="${suffix//\'/\'\\\'\'}$close" ;;
+            '"')
+                escaped="${suffix//\\/\\\\}"
+                escaped="${escaped//\"/\\\"}"
+                escaped="${escaped//\$/\\\$}"
+                escaped="${escaped//\`/\\\`}"
+                escaped="${escaped//\!/\"\\\!\"}$close" ;;
+            *) printf -v escaped '%q' "$suffix" ;;
+        esac
+        COMPREPLY+=("$escaped")
+    done < <(_ds_completion_sessions literal)
+}
+
 _ds() {
-    local cur prev
-    cur="${COMP_WORDS[COMP_CWORD]}"
-    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local cur prev raw target_mode remote
+    local -a completed
+    cur="${2-${COMP_WORDS[COMP_CWORD]:-}}"
+    prev="${COMP_WORDS[COMP_CWORD-1]:-}"
     COMPREPLY=()
 
 INIT_EOF
       _emit_completion_file_contract "    "
       cat <<'INIT_EOF'
+    if [[ -n "${COMP_LINE:-}" ]]; then
+        _ds_completion_bash_words
+    else
+        completed=("${COMP_WORDS[@]:0:COMP_CWORD}")
+        raw="$cur"
+    fi
+    _ds_completion_target_mode "${completed[@]:1}"
+    case "$target_mode" in
+        literal)
+            [[ "$remote" == 1 ]] || _ds_completion_bash_literal "$raw" "$cur"
+            return ;;
+        blocked) return ;;
+    esac
+
     # resurrect is a standalone hook command: `ds resurrect save FILE`,
     # `ds resurrect begin`, or `ds resurrect restore [FILE]`. Only its
     # snapshot slot takes a path; a session named save or restore elsewhere
@@ -1403,55 +1628,57 @@ INIT_EOF
             COMPREPLY=($(compgen -W "bash zsh" -- "$cur"))
             return ;;
         -k|--kill|--share|--unshare)
-            local sessions
-            sessions=$(tmux ls -F '#{session_name}'$'\t''#{@ds_managed}' 2>/dev/null | while IFS=$'\t' read -r s managed; do
-                if [[ -n "$managed" ]]; then echo "$s"
-                elif tmux show-environment -t "=$s" DS_MANAGED 2>/dev/null | grep -q '^DS_MANAGED='; then echo "$s"; fi
-            done 2>/dev/null)
-            COMPREPLY=($(compgen -W "$sessions" -- "$cur"))
+            local mode=bare name
+            [[ "$prev" == -k || "$prev" == --kill ]] || mode=managed
+            [[ "$target_mode" == option && --target == "$cur"* ]] && COMPREPLY+=(--target)
+            [[ "$remote" != 1 ]] || return
+            while IFS= read -r name; do
+                [[ "$name" == "$cur"* ]] && COMPREPLY+=("$name")
+            done < <(_ds_completion_sessions "$mode")
             return ;;
         -c|--connect|--share-via|-L|--forward|-R|--reverse)
             return ;;
     esac
 
     if [[ "$cur" == @* ]]; then
-        local hosts="" name _conn f
+        local name _conn f candidate
         for f in "$conf_dir"/$connect_config_glob; do
             [[ -f "$f" ]] || continue
             while read -r name _conn || [[ -n "$name" ]]; do
                 [[ -z "$name" || "$name" == '#'* ]] && continue
                 [[ "$name" == *'*'* || "$name" == *'?'* ]] && continue
-                hosts+=" @$name"
+                [[ "@$name" == "$cur"* ]] || continue
+                printf -v candidate '%q' "@$name"
+                COMPREPLY+=("$candidate")
             done < "$f"
         done
-        COMPREPLY=($(compgen -W "$hosts" -- "$cur"))
         return
     fi
 
-    local profiles="" f pname
+    local -a choices=(--list --kill --killall --share --unshare --no-attach
+        --connect --forward --reverse --share-via init resurrect --help)
+    [[ "$target_mode" == option ]] && choices+=(--target)
+    local f pname candidate
     for f in "$conf_dir"/$profile_script_glob; do
         [[ -f "$f" ]] || continue
         pname="${f##*/profile-}"; pname="${pname%.sh}"
-        profiles+=" $pname"
+        [[ "$pname" =~ $_ds_bare_session_re ]] && choices+=("$pname")
     done
     for f in "$conf_dir"/$profile_config_glob; do
         [[ -f "$f" ]] || continue
         while read -r pname _rest || [[ -n "$pname" ]]; do
             [[ -z "$pname" || "$pname" == \#* ]] && continue
-            profiles+=" $pname"
+            [[ "$pname" =~ $_ds_bare_session_re ]] && choices+=("$pname")
         done < "$f"
     done
 
-    local sessions=""
-    sessions=$(ds -l 2>/dev/null | while IFS=: read -r name _rest; do
-        [[ "$name" == "("* ]] && continue
-        echo "$name"
-    done)
-
-    # shellcheck disable=SC2086
-    COMPREPLY=($(compgen -W \
-        "--list --kill --killall --share --unshare --no-attach --connect --forward --reverse --share-via init resurrect --help$profiles $sessions" \
-        -- "$cur"))
+    for candidate in "${choices[@]}"; do
+        [[ "$candidate" == "$cur"* ]] && COMPREPLY+=("$candidate")
+    done
+    [[ "$remote" != 1 ]] || return
+    while IFS= read -r candidate; do
+        [[ "$candidate" == "$cur"* ]] && COMPREPLY+=("$candidate")
+    done < <(_ds_completion_sessions bare)
 }
 complete -F _ds ds
 INIT_EOF
@@ -1512,11 +1739,15 @@ INIT_EOF
 fi
 unset _ds_ready
 
+INIT_EOF
+      _emit_session_completion
+      cat <<'INIT_EOF'
+
 _ds() {
     local prev="${words[CURRENT-1]:-}"
     local cur="${words[CURRENT]:-}"
     local -a sessions hosts profiles options shells
-    local f name _conn pname
+    local f name _conn pname target_mode mode remote
 
 INIT_EOF
       _emit_completion_file_contract "    "
@@ -1538,6 +1769,16 @@ INIT_EOF
         --help
     )
 
+    _ds_completion_target_mode "${(@Q)words[2,CURRENT-1]}"
+    case "$target_mode" in
+        literal)
+            [[ "$remote" != 1 ]] || return
+            sessions=(${(f)"$(_ds_completion_sessions literal)"})
+            (( ${#sessions[@]} > 0 )) && compadd -- "${sessions[@]}"
+            return ;;
+        blocked) return ;;
+    esac
+
     # resurrect is a standalone hook command: `ds resurrect save FILE`,
     # `ds resurrect begin`, or `ds resurrect restore [FILE]`. Only its
     # snapshot slot takes a path; a session named save or restore elsewhere
@@ -1557,10 +1798,12 @@ INIT_EOF
             return
             ;;
         -k|--kill|--share|--unshare)
-            sessions=(${(f)"$(tmux ls -F '#{session_name}'$'\t''#{@ds_managed}' 2>/dev/null | while IFS=$'\t' read -r s managed; do
-                if [[ -n "$managed" ]]; then echo "$s"
-                elif tmux show-environment -t "=$s" DS_MANAGED 2>/dev/null | grep -q '^DS_MANAGED='; then echo "$s"; fi
-            done 2>/dev/null)"})
+            mode=bare
+            [[ "$prev" == -k || "$prev" == --kill ]] || mode=managed
+            if [[ "$remote" != 1 ]]; then
+                sessions=(${(f)"$(_ds_completion_sessions "$mode")"})
+            fi
+            [[ "$target_mode" == option ]] && sessions+=(--target)
             (( ${#sessions[@]} > 0 )) && compadd -- "${sessions[@]}"
             return
             ;;
@@ -1600,10 +1843,10 @@ INIT_EOF
         done < "$f"
     done
 
-    sessions=(${(f)"$(ds -l 2>/dev/null | while IFS=: read -r name _rest; do
-        [[ "$name" == "("* ]] && continue
-        echo "$name"
-    done)"})
+    if [[ "$remote" != 1 ]]; then
+        sessions=(${(f)"$(_ds_completion_sessions bare)"})
+    fi
+    [[ "$target_mode" == option ]] && options+=(--target)
 
     compadd -- "${options[@]}" "${profiles[@]}" "${sessions[@]}"
 }
@@ -1642,13 +1885,19 @@ _remote() {
       args+=("-l")
       ;;
     kill)
-      args+=("-k" "$SESSION")
+      args+=("-k")
+      [[ "$TARGET_LITERAL" == 1 ]] && args+=("--target")
+      args+=("$SESSION")
       ;;
     killall)
       args+=("--killall")
       ;;
     session)
-      remote_session="${SESSION:-ds}"
+      if [[ "$TARGET_LITERAL" == 1 ]]; then
+        args+=("--target")
+      else
+        remote_session="${SESSION:-ds}"
+      fi
       plugin_session="$remote_session"
       args+=("$remote_session")
       [[ -n "${DS_SHARE_VIA:-}" ]] && args+=("--share-via" "$DS_SHARE_VIA")
@@ -1761,6 +2010,19 @@ while [[ $# -gt 0 ]]; do
       DS_SHARE_VIA="$2"
       shift 2
       ;;
+    --target)
+      if [[ $# -lt 2 ]]; then
+        echo "ds: --target requires a literal session name" >&2
+        exit 1
+      fi
+      if [[ -n "$SESSION" || "$TARGET_LITERAL" == 1 ]]; then
+        echo "ds: only one session name allowed" >&2
+        exit 1
+      fi
+      TARGET_LITERAL=1
+      SESSION="$2"
+      shift 2
+      ;;
     --share)
       ACTION="share"
       shift
@@ -1855,7 +2117,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      if [[ -n "$SESSION" ]]; then
+      if [[ -n "$SESSION" || "$TARGET_LITERAL" == 1 ]]; then
         echo "ds: only one session name allowed" >&2
         exit 1
       fi
@@ -1869,41 +2131,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-_ensure_state_dir
-
-if [[ -z "$DS_SHARE_INFO_FILE" ]]; then
-  DS_SHARE_INFO_FILE="$(_default_share_info_file)"
-fi
-
-# Load share backend if requested (by flag or for actions that need it)
-if [[ -n "$DS_SHARE_VIA" ]]; then
-  _load_share_backend "$DS_SHARE_VIA"
-  _share_load_config
-elif [[ "$ACTION" == "share" || "$ACTION" == "unshare" || "$ACTION" == "list" ||
-  "$ACTION" == "kill" || "$ACTION" == "killall" ]]; then
-  # Auto-detect active backend from state directory
-  while IFS= read -r _sb; do
-    [[ -n "$_sb" ]] || continue
-    _sbn="${_sb##*/share-}"
-    _sbn="${_sbn%.sh}"
-    # shellcheck source=/dev/null
-    . "$_sb"
-    # Listing only annotates a shared session. A stable no-evidence observation
-    # may omit an annotation for a concurrently starting share; mutating actions
-    # always retain the backend's exact locked lifecycle probe.
-    if [[ "$ACTION" == "list" ]] && _share_obviously_inactive; then
-      _share_reset_stubs
-      continue
-    fi
-    if _share_running 2>/dev/null; then
-      DS_SHARE_VIA="$_sbn"
-      _share_load_config
-      break
-    fi
-    # Reset stubs if this backend isn't active
-    _share_reset_stubs
-  done < <(_share_backend_files)
-  unset _sb _sbn
+if [[ "$TARGET_LITERAL" == 1 &&
+  (("$ACTION" != session && "$ACTION" != kill) || -n "$DS_SHARE_VIA") ]]; then
+  echo "ds: --target is for attach or -k without sharing" >&2
+  exit 1
 fi
 
 # Validate: --killall and -l don't take a session name
@@ -1956,7 +2187,7 @@ fi
 # Resolve session/profile depending on the action
 case "$ACTION" in
   session)
-    if [[ -n "$HOST" ]]; then
+    if [[ -n "$HOST" || "$TARGET_LITERAL" == 1 ]]; then
       # Remote: skip local profile resolution — the remote ds handles it
       :
     else
@@ -1965,7 +2196,10 @@ case "$ACTION" in
       _resolve_profile
     fi
     ;;
-  kill | share | unshare)
+  kill)
+    [[ -z "$HOST" ]] || _resolve_session_target
+    ;;
+  share | unshare)
     _resolve_session_target
     ;;
 esac
@@ -1973,6 +2207,48 @@ esac
 if [[ -n "$HOST" ]]; then
   _remote
   exit $?
+fi
+
+# Only the host performing the tmux operation should inspect share state.
+_ensure_state_dir
+if [[ -z "$DS_SHARE_INFO_FILE" ]]; then
+  DS_SHARE_INFO_FILE="$(_default_share_info_file)"
+fi
+
+if [[ -n "$DS_SHARE_VIA" ]]; then
+  _load_share_backend "$DS_SHARE_VIA"
+  _share_load_config
+elif [[ "$ACTION" == "share" || "$ACTION" == "unshare" || "$ACTION" == "list" ||
+  "$ACTION" == "kill" || "$ACTION" == "killall" ]]; then
+  while IFS= read -r _sb; do
+    [[ -n "$_sb" ]] || continue
+    _sbn="${_sb##*/share-}"
+    _sbn="${_sbn%.sh}"
+    # shellcheck source=/dev/null
+    . "$_sb"
+    if [[ "$ACTION" == "kill" || "$ACTION" == "killall" ]]; then
+      # The hook locks even when there is no published share: a concurrent
+      # start must fail or finish before the kill can proceed.
+      if declare -F _share_stop_target >/dev/null; then
+        DS_SHARE_VIA="$_sbn"
+        _share_load_config
+        break
+      fi
+      _share_reset_stubs
+      continue
+    fi
+    if [[ "$ACTION" == "list" ]] && _share_obviously_inactive; then
+      _share_reset_stubs
+      continue
+    fi
+    if _share_running 2>/dev/null; then
+      DS_SHARE_VIA="$_sbn"
+      _share_load_config
+      break
+    fi
+    _share_reset_stubs
+  done < <(_share_backend_files)
+  unset _sb _sbn
 fi
 
 case "$ACTION" in

@@ -62,10 +62,13 @@ ds @myhost                      # default session on remote host
 ds @myhost -L 3011:3011         # forward local port 3011 → remote 3011 (ssh -L shorthand)
 ds @myhost -R 3333:2222         # reverse-forward remote port 3333 → local 2222 (ssh -R shorthand)
 
-ds -l                           # list active ds sessions
+ds -l                           # list all sessions on the selected tmux server
 ds -l @myhost                   # list sessions on remote host
 
+ds --target 'work:notes'        # attach by exact name, never create
+ds --target '@notes' @myhost    # attach to a literal name on myhost
 ds -k dev                       # kill session "dev"
+ds -k --target 'work space'     # kill one session by exact name
 ds -k                           # kill current session (inside tmux)
 ds --killall                    # kill all ds sessions
 
@@ -77,6 +80,19 @@ ds --share-via upterm           # create/attach and share in one step
 ds init bash                    # print Bash shell integration snippet
 ds init zsh                     # print Zsh shell integration snippet
 ```
+
+Listing and single-session operations work with sessions created directly by
+tmux as well as sessions created by `ds`. Bare names still use the usual
+attach-or-create behavior and the `ds` name grammar. Use `--target NAME` for
+existing-only attach or kill, including names with spaces or names that look
+like options, hosts, or tmux IDs. Quote the operand as needed. If a session
+has an empty name, type `--target ''`. Attaching to a native session does not
+add a `ds` profile or status settings.
+
+`--killall` only kills sessions with a session-local `ds` ownership marker
+(including restored or legacy managed sessions). Listing and targeting use
+one tmux server at a time, normally the current socket inside tmux and the
+default socket outside. They do not scan other sockets.
 
 Remote commands (`@host`) need `ds` installed on the remote host:
 
@@ -111,6 +127,8 @@ eval "$(ds init zsh)"
 ```
 
 This provides Zsh completion plus the same SSH auto-attach behavior.
+Session name completion only queries local tmux, and does not offer local names
+after a remote `@host` has already been entered.
 
 ### Auto-attach on SSH login
 
@@ -156,9 +174,10 @@ outside tmux within those minutes, but not after.
 
 ## Tmux Resurrect Integration
 
-`ds` can preserve its session identity inside a tmux-resurrect snapshot. This
-keeps restored sessions visible to `ds -l`, `ds --killall`, and shell
-completion, and restores the selected login shell for future windows.
+`ds` can preserve managed-session identity inside a tmux-resurrect snapshot.
+This retains the managed-only scope of `ds --killall` and restores the selected
+login shell for future windows. Native sessions do not need these records to
+appear in listing or completion.
 
 Configure tmux-resurrect to call the integration around its normal save and
 restore flow:
@@ -218,9 +237,14 @@ Each profile defines a `_profile_<name>()` function:
 # ${XDG_CONFIG_HOME:-$HOME/.config}/ds/profile-myprofile.sh
 _profile_myprofile() {
     local session="$1"
+    local target="${DS_PROFILE_TARGET:-$session}"
     # set up tmux windows/panes here
 }
 ```
+
+`DS_PROFILE_TARGET` contains the tmux session ID during profile setup. Use it as
+the target instead of the name so a rename or same-name replacement cannot
+redirect commands to a different session on the same server.
 
 ### Single-command profiles (data)
 
@@ -303,6 +327,9 @@ Share backends live in `lib/plugins/share-<backend>.sh` or as
 configuration directory as `share-<backend>.conf`.
 
 Only one session can be shared at a time. `ds -l` marks shared sessions with `[shared]`.
+Automatic Upterm cleanup on kill requires a share recorded for the exact tmux
+session. Use explicit `ds --unshare` to clean up older shares that only stored
+a name. Literal `--target` is not a sharing selector.
 
 ### Upterm backend
 
