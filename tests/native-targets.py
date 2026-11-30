@@ -2,10 +2,9 @@
 
 import os
 import pathlib
-import pty
-import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -158,37 +157,33 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
 
     def test_literal_attach_reaches_the_session_in_a_pty(self):
         target = self.create("-h")
-        master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
-        try:
-            child = subprocess.Popen(
-                [DS, "--target", "-h"],
-                env=self.env,
-                stdin=slave,
-                stdout=slave,
-                stderr=slave,
-                start_new_session=True,
-            )
-        finally:
-            os.close(slave)
-        try:
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline:
-                clients = self.tmux("list-clients", "-F", "#{session_id}").stdout.splitlines()
-                if target in clients:
-                    break
-                if child.poll() is not None:
-                    data = os.read(master, 4096) if select.select([master], [], [], 0.1)[0] else b""
-                    self.fail(f"ds exited before attaching: {data!r}")
-                time.sleep(0.025)
-            else:
-                self.fail(f"selected session did not acquire a client: {clients!r}")
-            self.tmux("detach-client", "-s", target)
-            self.assertEqual(child.wait(timeout=3), 0)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=3)
+        harness = pathlib.Path(__file__).with_name("pty-login.py")
+        # The harness owns the controlling terminal and continuously drains
+        # terminal output. In particular, a small PTY buffer cannot block
+        # the attach client from processing the detach request on macOS.
+        with subprocess.Popen(
+            [sys.executable, harness, "--timeout", "12", "", "--", DS, "--target", "-h"],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        ) as child:
+            attached = False
+            try:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and child.poll() is None:
+                    clients = self.tmux("list-clients", "-F", "#{session_id}").stdout.splitlines()
+                    if target in clients:
+                        attached = True
+                        self.tmux("detach-client", "-s", target)
+                        break
+                    time.sleep(0.025)
+            finally:
+                if not attached:
+                    self.tmux("kill-server", check=False)
+                # The harness already owns a bounded wait and reaps ds.
+                output, _ = child.communicate()
+            self.assertTrue(attached, output)
+            self.assertEqual(child.returncode, 0, output)
 
     def test_native_attach_does_not_install_options_or_hooks(self):
         target = self.create("native")
