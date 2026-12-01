@@ -1120,6 +1120,15 @@ _attach_herdr() {
   if [[ "$SESSION" == help ]]; then
     attach_argv=(herdr --session "$SESSION")
   fi
+  # Herdr names its first workspace from cwd, independently of the session.
+  # Give a fresh default session a recognizable home workspace without
+  # changing Herdr's native startup, or touching any saved workspace.
+  local seed="${DS_LIB_DIR%/*}/herdr-default-workspace.py"
+  if [[ "$SESSION" == ds && -t 0 && -t 1 && . -ef "${HOME:-}" && -n "$DS_LIB_DIR" && -f "$seed" ]] &&
+    command -v python3 >/dev/null 2>&1 &&
+    python3 -I "$seed" new "$SESSION" </dev/null >/dev/null 2>&1; then
+    python3 -I "$seed" label "$SESSION" "$$" </dev/null >/dev/null 2>&1 &
+  fi
   # The optional provider owns terminal-specific attachment metadata.
   # Resolve it on the session host, after SSH or ET has delivered the attach.
   local launcher

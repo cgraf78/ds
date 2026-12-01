@@ -110,6 +110,9 @@ The connecting machine does not need Herdr. `ds` delegates create-or-attach to
 Herdr itself, so reconnecting preserves the session's existing workspaces,
 tabs, and panes. No tmux profile is applied, even if the name matches one.
 Bare `ds` with Herdr selected names the session `ds`, not Herdr's `default`.
+On first launch from your home directory, `ds` also labels Herdr's initial
+workspace `ds` instead of `~` when Python 3 is available. Existing workspaces
+and directory-based labels for projects are unchanged.
 
 Set `DOTFILES_MUX=herdr` in a local shell to make ordinary `ds` and `ds NAME`
 select Herdr there. This preference does not change a remote request, SSH

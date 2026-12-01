@@ -7907,6 +7907,29 @@ cat >"$MOCK_BIN/herdr" <<'MOCK'
 #!/bin/sh
 printf '%s\n' "$*" >>"$MOCK_HERDR_LOG"
 case "$*" in
+    'session list --json')
+        printf '%s\n' "${MOCK_HERDR_SESSIONS:?}"
+        ;;
+    '--session ds workspace list')
+        [ -f "$MOCK_HERDR_START/ready" ] || exit 1
+        printf '%s\n' '{"result":{"workspaces":[{"workspace_id":"w7","label":"~"}]}}'
+        ;;
+    '--session ds workspace rename w7 ds')
+        : >"$MOCK_HERDR_START/renamed"
+        ;;
+    'session attach ds')
+        if [ -n "${MOCK_HERDR_START:-}" ]; then
+            : >"$MOCK_HERDR_START/ready"
+            if [ "${MOCK_HERDR_WAIT:-}" = 1 ]; then
+                _spin=0
+                while [ "$_spin" -lt 60 ]; do
+                    [ ! -f "$MOCK_HERDR_START/renamed" ] || break
+                    sleep 0.05
+                    _spin=$((_spin + 1))
+                done
+            fi
+        fi
+        ;;
     '--session ds status server --json')
         printf '{"running":true,"socket":"%s"}\n' "${MOCK_HERDR_SOCKET:-/tmp/ds-test-herdr.sock}"
         ;;
@@ -7932,6 +7955,39 @@ _run_herdr_ds "$ds_cli" --mux herdr
 _assert_exit "Herdr local: explicit selection works without a preference" 0 "$herdr_rc"
 _assert_eq "Herdr local: bare ds means native session named ds" 'session attach ds' "$(cat "$herdr_log")"
 _assert_eq "Herdr local: does not query or provision tmux" '' "$(cat "$TMUX_LOG")"
+
+if [[ -n $REAL_PYTHON3 ]]; then
+  herdr_home_login=("$BASH" --noprofile --norc -c "cd -- \"\$HOME\" || exit; exec \"\$@\"" _)
+  herdr_seed_fixture=$(_tmpdir)
+  _attach_probe_pty 'Herdr local: fresh bare attach' '' /usr/bin/env -u DS_SOURCED \
+    PATH="$MOCK_BIN:$PATH" MOCK_HERDR_START="$herdr_seed_fixture" MOCK_HERDR_WAIT=1 \
+    'MOCK_HERDR_SESSIONS={"sessions":[{"name":"default","running":false}]}' \
+    "${herdr_home_login[@]}" "$ds_cli" --mux herdr
+  _assert_file_exists 'Herdr local: labels the first workspace ds on creation' "$herdr_seed_fixture/renamed"
+  _assert_contains 'Herdr local: sets the label through the exact named session' \
+    '--session ds workspace rename w7 ds' "$(cat "$herdr_log")"
+
+  for herdr_running in true false; do
+    herdr_seed_fixture=$(_tmpdir)
+    : >"$herdr_log"
+    _attach_probe_pty 'Herdr local: existing default attach' '' /usr/bin/env -u DS_SOURCED \
+      PATH="$MOCK_BIN:$PATH" MOCK_HERDR_START="$herdr_seed_fixture" MOCK_HERDR_WAIT=1 \
+      "MOCK_HERDR_SESSIONS={\"sessions\":[{\"name\":\"ds\",\"running\":$herdr_running}]}" \
+      "${herdr_home_login[@]}" "$ds_cli"
+    _assert_file_exists 'Herdr local: still attaches to the existing ds session' "$herdr_seed_fixture/ready"
+    _assert_eq "Herdr local: existing ds (running=$herdr_running) never relabels" \
+      $'session list --json\nsession attach ds' "$(cat "$herdr_log")"
+  done
+
+  herdr_seed_fixture=$(_tmpdir)
+  : >"$herdr_log"
+  _attach_probe_pty 'Herdr local: launch from project' '' /usr/bin/env -u DS_SOURCED \
+    PATH="$MOCK_BIN:$PATH" MOCK_HERDR_START="$herdr_seed_fixture" \
+    'MOCK_HERDR_SESSIONS={"sessions":[]}' "$BASH" --noprofile --norc -c \
+    "cd -- \"\$1\" || exit; shift; exec \"\$@\"" _ "$herdr_seed_fixture" "$ds_cli"
+  _assert_eq 'Herdr local: keeps the project label and skips home initialization' \
+    'session attach ds' "$(cat "$herdr_log")"
+fi
 
 _run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" dev-work_2
 _assert_exit "Herdr local: preference selects Herdr" 0 "$herdr_rc"
