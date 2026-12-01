@@ -27,6 +27,7 @@ TEST_HOME=$(_tmpdir)
 export HOME="$TEST_HOME"
 unset XDG_CONFIG_HOME
 unset XDG_STATE_HOME
+unset DOTFILES_MUX HERDR_ENV HERDR_PANE_ID HERDR_SESSION HERDR_SOCKET_PATH
 export CONF_DIR="$TEST_HOME/.config/ds"
 mkdir -p "$CONF_DIR"
 
@@ -7147,6 +7148,7 @@ attach_probe_inputrc="$attach_probe_dir/inputrc"
 : >"$attach_probe_inputrc"
 attach_probe_env=(
   -u TMUX -u TMUX_PANE -u NO_TMUX
+  DOTFILES_MUX=herdr
   DS_ATTACH_LOG="$attach_probe_log" DS_SSH_AUTO_ATTACH=ds SSH_CONNECTION=x
   SSH_TTY=/dev/pts/99 DS_STATE_DIR="$attach_probe_dir/state"
   ZDOTDIR="$attach_probe_dir/zdotdir" HISTFILE="$attach_probe_dir/history" TERM=dumb
@@ -7221,13 +7223,14 @@ _assert_attach_probe_pty() {
   shift
   rm -f "$handoff"
   _attach_probe_pty "ds init $label: idle pty login" "" "$@"
-  _assert_eq "ds init $label: idle pty attaches" "ATTACH ds" "$(cat "$attach_probe_log")"
+  _assert_eq "ds init $label: SSH auto-attach stays tmux with a Herdr preference" \
+    "ATTACH --mux tmux ds" "$(cat "$attach_probe_log")"
   rm -f "$marker"
   _attach_probe_pty "ds init $label: queued pty login" ": >'$marker'; exit"$'\n' "$@"
   _assert_eq "ds init $label: queued pty line skips auto-attach" "" "$(cat "$attach_probe_log")"
   _assert_file_exists "ds init $label: queued pty line runs in the shell" "$marker"
   _attach_probe_pty "ds init $label: partial pty login" "echo partial" "$@"
-  _assert_eq "ds init $label: partial pty line still attaches" "ATTACH ds" \
+  _assert_eq "ds init $label: partial pty line still attaches" "ATTACH --mux tmux ds" \
     "$(cat "$attach_probe_log")"
   # An ET command session that logs in while `ds @host` via ET has its
   # attach-next pending must run its command and leave the handoff alone.
@@ -7242,8 +7245,8 @@ _assert_attach_probe_pty() {
   _assert_file_exists "ds init $label: queued pty line leaves the handoff pending" "$handoff"
   printf '%s\n' dev >"$handoff"
   _attach_probe_pty "ds init $label: idle pty login with a pending handoff" "" "$@"
-  _assert_eq "ds init $label: idle pty takes a pending handoff" "ATTACH dev" \
-    "$(cat "$attach_probe_log")"
+  _assert_eq "ds init $label: ET handoff stays tmux with a Herdr preference" \
+    "ATTACH --mux tmux dev" "$(cat "$attach_probe_log")"
   _assert_file_missing "ds init $label: idle pty consumes the handoff" "$handoff"
 }
 
@@ -7257,7 +7260,7 @@ _assert_contains "ds init bash: queued stdin is preserved for the shell" \
 _assert_eq "ds init bash: queued stdin skips auto-attach" "" "$(cat "$attach_probe_log")"
 # shellcheck disable=SC2016 # $1 expands inside the test shell program.
 _attach_probe_run "" "$BASH" --noprofile --norc -i -c 'source "$1"' bash "$bash_init_file"
-_assert_eq "ds init bash: idle stdin still attaches" "ATTACH ds" "$(cat "$attach_probe_log")"
+_assert_eq "ds init bash: idle stdin still attaches" "ATTACH --mux tmux ds" "$(cat "$attach_probe_log")"
 _assert_attach_probe_quiet "ds init bash: idle login prints no snippet errors"
 # shellcheck disable=SC2016 # $1 expands inside the test shell program.
 _attach_probe_run "" /usr/bin/env TMUX=/tmp/ds-test-tmux,1,0 "$BASH" --noprofile --norc -i \
@@ -7292,7 +7295,7 @@ if [[ -n "$REAL_PYTHON3" ]]; then
   if [[ -x /bin/bash ]] && /bin/bash -c '((BASH_VERSINFO[0] < 4))'; then
     _attach_probe_pty "ds init bash 3: queued pty login" ": queued; exit"$'\n' \
       /bin/bash --noprofile --rcfile "$bash_init_file" -i
-    _assert_eq "ds init bash 3: queued pty line still attaches" "ATTACH ds" \
+    _assert_eq "ds init bash 3: queued pty line still attaches" "ATTACH --mux tmux ds" \
       "$(cat "$attach_probe_log")"
   else
     echo "  SKIP: /bin/bash is not bash 3 (macOS-only legacy probe case)"
@@ -7356,7 +7359,7 @@ _assert_handoff_gate() {
   _attach_probe_run "" "${handoff_env[@]}" "${interactive[@]}" "$idle_program" "$label" "$init_file"
   _assert_attach_probe_quiet "ds init $label: an idle handoff login prints no snippet errors"
   _assert_eq "ds init $label: connect handoff preserves argument boundaries" \
-    $'COUNT=3\nARG=-k\nARG=dev work\nARG=dev*' "$(cat "$handoff_log")"
+    $'COUNT=5\nARG=--mux\nARG=tmux\nARG=-k\nARG=dev work\nARG=dev*' "$(cat "$handoff_log")"
   _assert_file_missing "ds init $label: connect handoff consumes attach-next" "$file"
 
   : >"$handoff_log"
@@ -7370,7 +7373,7 @@ _assert_handoff_gate() {
     "LEFTOVER=[echo PROBE-KEPT]" "$(cat "$attach_probe_out")"
 
   local case_env
-  for case_env in NO_TMUX=1 NO_TMUX=yes TMUX=/tmp/ds-test-tmux,1,0; do
+  for case_env in NO_TMUX=1 NO_TMUX=yes TMUX=/tmp/ds-test-tmux,1,0 HERDR_ENV=1; do
     : >"$handoff_log"
     printf '%s\n' dev >"$file"
     _attach_probe_run "" "${handoff_env[@]}" "$case_env" "${interactive[@]}" "$idle_program" \
@@ -7398,7 +7401,7 @@ _assert_handoff_gate() {
     'find() { return 1; }; rm() { return 0; }; source "$1"' "$label" "$init_file"
   _assert_attach_probe_quiet "ds init $label: a handoff login with find and rm functions prints no snippet errors"
   _assert_eq "ds init $label: find and rm functions do not change the handoff" \
-    $'COUNT=1\nARG=dev' "$(cat "$handoff_log")"
+    $'COUNT=3\nARG=--mux\nARG=tmux\nARG=dev' "$(cat "$handoff_log")"
   _assert_file_missing "ds init $label: find and rm functions do not keep attach-next" "$file"
 
   : >"$handoff_log"
@@ -7418,7 +7421,7 @@ _assert_handoff_gate() {
     _age_file "$file" 180
     _attach_probe_run "" "${handoff_env[@]}" "${interactive[@]}" "$idle_program" "$label" "$init_file"
     _assert_attach_probe_quiet "ds init $label: a three-minute-old handoff login prints no snippet errors"
-    _assert_eq "ds init $label: a three-minute-old handoff is taken" $'COUNT=1\nARG=dev' \
+    _assert_eq "ds init $label: a three-minute-old handoff is taken" $'COUNT=3\nARG=--mux\nARG=tmux\nARG=dev' \
       "$(cat "$handoff_log")"
 
     : >"$handoff_log"
@@ -7438,7 +7441,7 @@ _assert_handoff_gate() {
   _attach_probe_run "" "${handoff_env[@]}" PATH="$handoff_bin:$handoff_nofind_bin" \
     "${interactive[@]}" "$idle_program" "$label" "$init_file"
   _assert_attach_probe_quiet "ds init $label: a handoff login without find prints no snippet errors"
-  _assert_eq "ds init $label: without find an old handoff is still taken" $'COUNT=1\nARG=dev' \
+  _assert_eq "ds init $label: without find an old handoff is still taken" $'COUNT=3\nARG=--mux\nARG=tmux\nARG=dev' \
     "$(cat "$handoff_log")"
   rm -f "$file"
 }
@@ -7566,7 +7569,7 @@ if [[ -n "$REAL_ZSH" ]]; then
   _assert_eq "ds init zsh: queued stdin skips auto-attach" "" "$(cat "$attach_probe_log")"
   # shellcheck disable=SC2016 # $1 expands inside the zsh program.
   _attach_probe_run "" "$REAL_ZSH" -fic 'source "$1"' zsh "$zsh_init_file"
-  _assert_eq "ds init zsh: idle stdin still attaches" "ATTACH ds" "$(cat "$attach_probe_log")"
+  _assert_eq "ds init zsh: idle stdin still attaches" "ATTACH --mux tmux ds" "$(cat "$attach_probe_log")"
   _assert_attach_probe_quiet "ds init zsh: idle login prints no snippet errors"
   # shellcheck disable=SC2016 # $1 expands inside the zsh program.
   _attach_probe_run "" /usr/bin/env TMUX=/tmp/ds-test-tmux,1,0 "$REAL_ZSH" -fic \
@@ -7583,7 +7586,7 @@ if [[ -n "$REAL_ZSH" ]]; then
   # shellcheck disable=SC2016 # $1 expands inside the zsh program.
   _attach_probe_run 'echo PROBE-KEPT' "$REAL_ZSH" -fic 'zmodload() { return 1; }; source "$1"' \
     zsh "$zsh_init_file"
-  _assert_eq "ds init zsh: missing zselect falls back to attaching" "ATTACH ds" \
+  _assert_eq "ds init zsh: missing zselect falls back to attaching" "ATTACH --mux tmux ds" \
     "$(cat "$attach_probe_log")"
   if [[ -n "$REAL_PYTHON3" ]]; then
     # A login reads the snippet from $ZDOTDIR/.zshrc; -d skips the global rc
@@ -7885,6 +7888,127 @@ result=$(DS_SOURCED='' "$SCRIPT_DIR/../bin/ds" myarbitrarysession @server1 2>&1 
 _assert_not_contains "ds nonexistent-profile @host: no profile error" "unknown profile" "$result"
 _assert_contains "ds arbitrary session @host: reaches SSH" 'SSH_HOST=server1' "$(cat "$REMOTE_LOG")"
 _assert_contains "ds arbitrary session @host: uses navigation provider" $'ssh\n-t\n--\nserver1\n' "$(cat "$TERMNAV_LOG")"
+
+# The native Herdr launcher should bypass ds's tmux profiles and state logic.
+herdr_log="$MOCK_BIN/herdr.log"
+export MOCK_HERDR_LOG="$herdr_log"
+export MOCK_HERDR_SHELL_PID=$$
+cat >"$MOCK_BIN/herdr" <<'MOCK'
+#!/bin/sh
+printf '%s\n' "$*" >>"$MOCK_HERDR_LOG"
+case "$*" in
+    '--session ds status server --json')
+        printf '{"running":true,"socket":"%s"}\n' "${MOCK_HERDR_SOCKET:-/tmp/ds-test-herdr.sock}"
+        ;;
+    'pane process-info --pane wA:pB')
+        printf '{"result":{"process_info":{"pane_id":"%s","shell_pid":%s}}}\n' \
+            "${MOCK_HERDR_PANE:-wA:pB}" "${MOCK_HERDR_SHELL_PID:?}"
+        ;;
+esac
+MOCK
+chmod +x "$MOCK_BIN/herdr"
+
+_run_herdr_ds() {
+  : >"$herdr_log"
+  : >"$TMUX_LOG"
+  : >"$REMOTE_LOG"
+  : >"$TERMNAV_LOG"
+  herdr_rc=0
+  herdr_output=$(env -u DS_SOURCED -u TMUX -u TMUX_PANE "$@" 2>&1) || herdr_rc=$?
+}
+ds_cli="$SCRIPT_DIR/../bin/ds"
+
+_run_herdr_ds "$ds_cli" --mux herdr
+_assert_exit "Herdr local: explicit selection works without a preference" 0 "$herdr_rc"
+_assert_eq "Herdr local: bare ds means native session named ds" 'session attach ds' "$(cat "$herdr_log")"
+_assert_eq "Herdr local: does not query or provision tmux" '' "$(cat "$TMUX_LOG")"
+
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" dev-work_2
+_assert_exit "Herdr local: preference selects Herdr" 0 "$herdr_rc"
+_assert_eq "Herdr local: keeps full native name without applying tmux profiles" \
+  'session attach dev-work_2' "$(cat "$herdr_log")"
+
+_run_herdr_ds "$ds_cli" --mux herdr help
+_assert_exit "Herdr local: literal help name works" 0 "$herdr_rc"
+_assert_eq "Herdr local: avoids native attach's help keyword" '--session help' "$(cat "$herdr_log")"
+
+_run_herdr_ds DOTFILES_MUX=herdr MOCK_SESSIONS=ds "$ds_cli" --mux tmux ds
+_assert_exit "Herdr local: explicit tmux overrides the preference" 0 "$herdr_rc"
+_assert_contains "Herdr local: explicit tmux actually attaches" 'attach-session -t' "$(cat "$TMUX_LOG")"
+_assert_eq "Herdr local: explicit tmux never invokes Herdr" '' "$(cat "$herdr_log")"
+
+_run_herdr_ds DOTFILES_MUX=herdr TMUX=/tmp/ds-test-tmux,1,0 "$ds_cli" ds
+_assert_exit "Herdr local: preference does not override an existing tmux context" 0 "$herdr_rc"
+_assert_eq "Herdr local: existing tmux path does not nest Herdr" '' "$(cat "$herdr_log")"
+
+_run_herdr_ds "$ds_cli" --mux herdr 'bad:name'
+_assert_exit "Herdr local: invalid session name exits before launching" 1 "$herdr_rc"
+_assert_eq "Herdr local: no native command on an invalid name" '' "$(cat "$herdr_log")"
+
+for herdr_op in '-l' '-k ds' '--killall' '--target ds' '--no-attach' '--share' '--unshare' \
+  '--share-via upterm' 'resurrect begin' 'init bash'; do
+  read -r -a herdr_args <<<"$herdr_op"
+  _run_herdr_ds "$ds_cli" --mux herdr "${herdr_args[@]}"
+  _assert_exit "Herdr local: explicit Herdr rejects $herdr_op" 1 "$herdr_rc"
+  _assert_eq "Herdr local: $herdr_op never reaches a multiplexer" '' "$(cat "$herdr_log" "$TMUX_LOG")"
+done
+
+if command -v jq >/dev/null; then
+  herdr_context=(HERDR_ENV=1 HERDR_SESSION=ds HERDR_PANE_ID=wA:pB HERDR_SOCKET_PATH=/tmp/ds-test-herdr.sock)
+  _run_herdr_ds "${herdr_context[@]}" "$ds_cli"
+  _assert_exit "Herdr pane: exact same-session attach is a no-op even without launch preference" 0 "$herdr_rc"
+  _assert_eq "Herdr pane: exact context is queried but never attached again" \
+    $'--session ds status server --json\npane process-info --pane wA:pB' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "${herdr_context[@]}" "$ds_cli" another
+  _assert_exit "Herdr pane: different session cannot be attached while nested" 1 "$herdr_rc"
+  _assert_contains "Herdr pane: different session tells the user to detach" 'detach' "$herdr_output"
+  _assert_not_contains "Herdr pane: no attachment to another session" 'session attach' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "${herdr_context[@]}" MOCK_HERDR_SOCKET=/tmp/different.sock "$ds_cli"
+  _assert_exit "Herdr pane: stale socket is rejected" 1 "$herdr_rc"
+  _assert_not_contains "Herdr pane: stale socket never queries a pane" 'pane process-info' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "${herdr_context[@]}" MOCK_HERDR_SHELL_PID=4294967295 "$ds_cli"
+  _assert_exit "Herdr pane: reused pane ID owned by an unrelated shell is rejected" 1 "$herdr_rc"
+  _assert_not_contains "Herdr pane: an unrelated shell cannot launch another session" 'session attach' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "${herdr_context[@]}" MOCK_HERDR_PANE=wA:pC "$ds_cli"
+  _assert_exit "Herdr pane: aliased pane ID is rejected" 1 "$herdr_rc"
+  _assert_eq "Herdr pane: stale ID does not fall back to tmux" '' "$(cat "$TMUX_LOG")"
+fi
+
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" --mux herdr @server1 -c ssh -L 8001:8000 -R 9000:9001
+_assert_exit "Herdr SSH: default session dispatch succeeds" 0 "$herdr_rc"
+_assert_contains "Herdr SSH: uses the same SSH forward argv" \
+  'SSH_ARGS=-t -L 8001:localhost:8000 -R 9000:localhost:9001 -- server1' "$(cat "$REMOTE_LOG")"
+_assert_contains "Herdr SSH: remote args include explicit mux and literal ds" \
+  '--mux\ herdr\ ds' "$(cat "$REMOTE_LOG")"
+_assert_eq "Herdr SSH: no need for a local Herdr binary or Termnav relay" '' "$(cat "$herdr_log" "$TERMNAV_LOG")"
+
+_run_herdr_ds "$ds_cli" --mux herdr dev-next @server1 -c ssh
+_assert_exit "Herdr SSH: named session dispatch succeeds" 0 "$herdr_rc"
+_assert_contains "Herdr SSH: named native session crosses SSH unchanged" \
+  '--mux\ herdr\ dev-next' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" dev @server1 -c ssh
+_assert_exit "Herdr SSH: the local preference cannot select a remote mux" 0 "$herdr_rc"
+_assert_contains "Herdr SSH: ordinary tmux attach still uses the existing relay" \
+  $'ssh\n-t\n--\nserver1\n' "$(cat "$TERMNAV_LOG")"
+_assert_not_contains "Herdr SSH: local preference does not enter the remote command" \
+  '--mux\ herdr' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds "$ds_cli" --mux herdr dev @server1 -c et
+_assert_exit "Herdr ET: rejects unsupported transport before connecting" 1 "$herdr_rc"
+_assert_contains "Herdr ET: gives the working transport override" '-c ssh' "$herdr_output"
+_assert_eq "Herdr ET: does not reach SSH to write attach-next or start ET" '' "$(cat "$REMOTE_LOG")"
+
+printf '%s\n' 'herdr-et-test et' >"$CONF_DIR/connect-herdr-test.conf"
+_run_herdr_ds "$ds_cli" --mux herdr dev @herdr-et-test
+_assert_exit "Herdr ET: rejects a resolved default of ET too" 1 "$herdr_rc"
+_assert_eq "Herdr ET: configured ET still never connects" '' "$(cat "$REMOTE_LOG")"
+rm -f "$CONF_DIR/connect-herdr-test.conf"
+rm -f "$MOCK_BIN/herdr"
 
 # Test SSH remote dispatch (dev profile session)
 result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev \

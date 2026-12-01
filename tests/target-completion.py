@@ -195,6 +195,33 @@ class CompletionTest(unittest.TestCase):
                     [["dataprofile"], ["scriptprofile"], ["@hostsample"]],
                 )
 
+    def test_mux_completes_values_without_using_tmux_session_names_for_herdr(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds --mu\t",
+                            "ds --mux her\t",
+                            "ds --mux tm\t",
+                            "ds --mux herdr alpha\t",
+                            "ds --mux herdr datapro\t",
+                            "ds --mux herdr @hostsam\t",
+                            "ds --mux tmux --target spac\t",
+                        ],
+                    ),
+                    [
+                        ["--mux"],
+                        ["--mux", "herdr"],
+                        ["--mux", "tmux"],
+                        ["--mux", "herdr", "alpha"],
+                        ["--mux", "herdr", "datapro"],
+                        ["--mux", "herdr", "@hostsample"],
+                        ["--mux", "tmux", "--target", "space name"],
+                    ],
+                )
+
     def test_explicit_remote_host_does_not_offer_local_sessions(self) -> None:
         for shell in ("bash", "zsh"):
             with self.subTest(shell=shell):

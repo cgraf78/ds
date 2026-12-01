@@ -1,8 +1,9 @@
 .TH DS 1 "2026-08-10" "ds" "User Commands"
 .SH NAME
-ds \- create and manage local or remote tmux dev sessions
+ds \- create and attach to local or remote dev sessions
 .SH SYNOPSIS
 .B ds
+.RI [ "--mux tmux|herdr" ]
 .RI [ "session | --target name" ]
 .RI [ @host ]
 .br
@@ -43,8 +44,8 @@ ds \- create and manage local or remote tmux dev sessions
 .RI [ file ]
 .SH DESCRIPTION
 .B ds
-creates tmux development sessions locally or on remote hosts. A session name
-selects a profile; a suffix after the first dash is treated as an instance tag
+creates development sessions locally or on remote hosts. tmux is the default.
+In tmux, a session name selects a profile. A suffix after the first dash is treated as an instance tag
 when the prefix matches a known profile. Bare names may contain only
 letters, digits, dash and underscore. Use
 .B --target
@@ -62,6 +63,24 @@ is an absolute path, or under
 otherwise.
 The configuration paths below are relative to that directory.
 .SH OPTIONS
+.TP
+.BI --mux " tmux|herdr"
+Select the multiplexer explicitly. With
+.BR herdr ,
+the name selects a native Herdr TUI session, without applying a tmux profile.
+Without a session name, the session is named
+.BR ds .
+Install Herdr on the session host. Remote Herdr sessions require SSH, not ET,
+and a ds version that supports this option on both ends.
+Use Herdr itself for session administration. In Herdr mode,
+.B jq
+is used only to verify that a request from an existing pane targets its own session.
+.PP
+Set
+.B DOTFILES_MUX=herdr
+to prefer Herdr for ordinary local creates and attaches outside tmux.
+The preference does not affect remote requests, SSH auto-attach, ET handoffs,
+or tmux management commands.
 .TP
 .BR -l ", " --list
 List all sessions on the selected tmux server, including native tmux sessions.
