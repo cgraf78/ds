@@ -101,11 +101,12 @@ default socket outside. They do not scan other sockets.
 ds --mux herdr                       # native Herdr session named ds
 ds --mux herdr work                  # native Herdr session named work
 ds --mux herdr work @myhost -c ssh   # the same name on another host
+ds --mux herdr work @myhost -c et    # the same session over Eternal Terminal
 ```
 
 Install the standalone `herdr` TUI on the host that will run the session.
 For a remote session, both ends need a `ds` version that supports `--mux`.
-The SSH client does not need Herdr. `ds` delegates create-or-attach to
+The connecting machine does not need Herdr. `ds` delegates create-or-attach to
 Herdr itself, so reconnecting preserves the session's existing workspaces,
 tabs, and panes. No tmux profile is applied, even if the name matches one.
 Bare `ds` with Herdr selected names the session `ds`, not Herdr's `default`.
@@ -113,8 +114,11 @@ Bare `ds` with Herdr selected names the session `ds`, not Herdr's `default`.
 Set `DOTFILES_MUX=herdr` in a local shell to make ordinary `ds` and `ds NAME`
 select Herdr there. This preference does not change a remote request, SSH
 auto-attach, ET handoff, a current tmux context, or tmux management commands.
-Use `--mux tmux` to select tmux explicitly. Remote Herdr requires SSH. If a
-host normally uses ET or a different transport, add `-c ssh`.
+Use `--mux tmux` to select tmux explicitly. Remote Herdr supports SSH and ET.
+When the host already selects ET, `ds --mux herdr work @myhost` works without
+`-c et`. ET uses the same shell-startup handoff as tmux, including the same
+requirements for the remote shell described below. Connect methods other
+than SSH and ET require an explicit `-c ssh` or `-c et` override for Herdr.
 
 Inside a Herdr pane, a create-or-attach request for the verified current
 session is a no-op. Install `jq` on the session host for this check. To

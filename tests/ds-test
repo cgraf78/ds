@@ -7819,6 +7819,11 @@ printf 'SSH_ARG=%s\n' "$@" >> "${REMOTE_LOG:-/dev/null}"
 if [[ "${MOCK_SSH_FAIL:-0}" == "1" ]]; then
     exit 42
 fi
+if [[ -n "${MOCK_SSH_HANDOFF_STATE:-}" ]]; then
+    # Execute the real remote writer against a disposable peer state directory.
+    [[ $# == 2 && $1 == server1 ]] || exit 45
+    DS_STATE_DIR="$MOCK_SSH_HANDOFF_STATE" exec /bin/sh -c "${!#}"
+fi
 if [[ "${MOCK_SSH_READ_STDIN:-0}" == "1" ]]; then
     _stdin_index=0
     while IFS= read -r _stdin; do
@@ -7838,6 +7843,7 @@ chmod +x "$MOCK_BIN/autossh"
 cat >"$MOCK_BIN/et" <<'MOCK'
 #!/usr/bin/env bash
 echo "ET_ARGS=$*" >> "${REMOTE_LOG:-/dev/null}"
+printf 'ET_ARG=%s\n' "$@" >> "${REMOTE_LOG:-/dev/null}"
 MOCK
 chmod +x "$MOCK_BIN/et"
 
@@ -7998,15 +8004,80 @@ _assert_contains "Herdr SSH: ordinary tmux attach still uses the existing relay"
 _assert_not_contains "Herdr SSH: local preference does not enter the remote command" \
   '--mux\ herdr' "$(cat "$REMOTE_LOG")"
 
-_run_herdr_ds "$ds_cli" --mux herdr dev @server1 -c et
-_assert_exit "Herdr ET: rejects unsupported transport before connecting" 1 "$herdr_rc"
-_assert_contains "Herdr ET: gives the working transport override" '-c ssh' "$herdr_output"
-_assert_eq "Herdr ET: does not reach SSH to write attach-next or start ET" '' "$(cat "$REMOTE_LOG")"
+et_herdr_fixture=$(_tmpdir)
+et_herdr_state="$et_herdr_fixture/state"
+et_herdr_bin="$et_herdr_fixture/bin"
+mkdir -p "$et_herdr_bin"
+ln -s "$ds_cli" "$et_herdr_bin/ds"
+ln -s "$BASH" "$et_herdr_bin/bash"
+for et_herdr_tool in herdr tmux ssh et autossh termnav; do
+  ln -s "$MOCK_BIN/$et_herdr_tool" "$et_herdr_bin/$et_herdr_tool"
+done
+for et_herdr_shell in bash zsh; do
+  if [[ $et_herdr_shell == bash ]]; then
+    et_herdr_shell_bin=$BASH
+    et_herdr_shell_flags=(--noprofile --norc -i)
+  else
+    [[ -n $REAL_ZSH ]] || continue
+    et_herdr_shell_bin=$REAL_ZSH
+    et_herdr_shell_flags=(-f -i)
+  fi
+  DS_STATE_DIR="$et_herdr_state" env -u DS_SOURCED "$ds_cli" init "$et_herdr_shell" \
+    >"$et_herdr_fixture/$et_herdr_shell.init"
+  _run_herdr_ds MOCK_SSH_HANDOFF_STATE="$et_herdr_state" "$ds_cli" \
+    --mux herdr dev-next @server1 -c et -L 8001:8000 -R 9000:9001
+  _assert_exit "Herdr ET ($et_herdr_shell): dispatch succeeds" 0 "$herdr_rc"
+  _assert_eq "Herdr ET ($et_herdr_shell): writes the selected mux and exact session on the peer" \
+    $'--mux\nherdr\ndev-next' "$(cat "$et_herdr_state/attach-next" 2>/dev/null || true)"
+  _assert_eq "Herdr ET ($et_herdr_shell): opens ET with only the original forwarding argv" \
+    $'ET_ARG=-t\nET_ARG=8001:8000\nET_ARG=-r\nET_ARG=9000:9001\nET_ARG=server1' \
+    "$(grep '^ET_ARG=' "$REMOTE_LOG")"
+  _assert_eq "Herdr ET ($et_herdr_shell): does not attach on the initiating machine" \
+    '' "$(cat "$herdr_log")"
+  if [[ $herdr_rc != 0 || -z $REAL_PYTHON3 ]]; then
+    continue
+  fi
+  et_herdr_login=(/usr/bin/env -u DS_SOURCED -u DS_SSH_AUTO_ATTACH -u SSH_TTY -u SSH_CONNECTION
+    -u TMUX -u HERDR_ENV -u HERDR_PANE_ID -u NO_TMUX DOTFILES_MUX=tmux
+    DS_STATE_DIR="$et_herdr_state"
+    PATH="$et_herdr_bin:/usr/bin:/bin" "$et_herdr_shell_bin" "${et_herdr_shell_flags[@]}" -c)
+  # A queued command for a different login must not consume this request.
+  # shellcheck disable=SC2016 # The receiver shell expands the program.
+  _attach_probe_pty "Herdr ET ($et_herdr_shell): queued PTY login" $'already-queued\n' \
+    "${et_herdr_login[@]}" 'source "$1"; IFS= read -r line; printf "UNCHANGED=[%s]\n" "$line"' \
+    "$et_herdr_shell" "$et_herdr_fixture/$et_herdr_shell.init"
+  _assert_contains "Herdr ET ($et_herdr_shell): leaves the queued line for the shell" \
+    'UNCHANGED=[already-queued]' "$(cat "$attach_probe_dir/pty.out")"
+  _assert_eq "Herdr ET ($et_herdr_shell): queued command never launches Herdr" '' "$(cat "$herdr_log")"
+  _assert_file_exists "Herdr ET ($et_herdr_shell): queued command keeps the handoff" "$et_herdr_state/attach-next"
+  # The ET process opens an interactive terminal without injecting input. Run
+  # the emitted receiver and real peer ds on just such a disposable PTY.
+  # shellcheck disable=SC2016 # The receiver shell expands its own first argument.
+  _attach_probe_pty "Herdr ET ($et_herdr_shell): idle PTY login" '' "${et_herdr_login[@]}" \
+    'source "$1"; exit 7' "$et_herdr_shell" "$et_herdr_fixture/$et_herdr_shell.init"
+  _assert_eq "Herdr ET ($et_herdr_shell): launches the exact named Herdr session once" \
+    'session attach dev-next' "$(cat "$herdr_log")"
+  _assert_eq "Herdr ET ($et_herdr_shell): does not probe or start tmux on the peer" \
+    '' "$(cat "$TMUX_LOG")"
+  _assert_file_missing "Herdr ET ($et_herdr_shell): consumes the handoff" "$et_herdr_state/attach-next"
+done
 
 printf '%s\n' 'herdr-et-test et' >"$CONF_DIR/connect-herdr-test.conf"
-_run_herdr_ds "$ds_cli" --mux herdr dev @herdr-et-test
-_assert_exit "Herdr ET: rejects a resolved default of ET too" 1 "$herdr_rc"
-_assert_eq "Herdr ET: configured ET still never connects" '' "$(cat "$REMOTE_LOG")"
+_run_herdr_ds MOCK_SSH_READ_STDIN=1 "$ds_cli" --mux herdr @herdr-et-test
+_assert_exit "Herdr ET: honors the configured ET transport" 0 "$herdr_rc"
+_assert_contains "Herdr ET: sends the default session name and mux" \
+  $'SSH_STDIN[0]=--mux\nSSH_STDIN[1]=herdr\nSSH_STDIN[2]=ds' "$(cat "$REMOTE_LOG")"
+_assert_contains "Herdr ET: connects without an explicit transport flag" \
+  'ET_ARGS=herdr-et-test' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_READ_STDIN=1 "$ds_cli" @herdr-et-test
+_assert_exit "ET: the local preference does not change an ordinary remote request" 0 "$herdr_rc"
+_assert_eq "ET: an ordinary request keeps its legacy tmux payload" \
+  'SSH_STDIN[0]=ds' "$(grep '^SSH_STDIN\[' "$REMOTE_LOG")"
+
+_run_herdr_ds "$ds_cli" --mux herdr dev @server1 -c autossh
+_assert_exit "Herdr: an unsupported transport still fails closed" 1 "$herdr_rc"
+_assert_eq "Herdr: unsupported transport does not connect" '' "$(cat "$REMOTE_LOG")"
 rm -f "$CONF_DIR/connect-herdr-test.conf"
 rm -f "$MOCK_BIN/herdr"
 

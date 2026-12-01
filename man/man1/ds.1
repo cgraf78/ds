@@ -70,8 +70,9 @@ Select the multiplexer explicitly. With
 the name selects a native Herdr TUI session, without applying a tmux profile.
 Without a session name, the session is named
 .BR ds .
-Install Herdr on the session host. Remote Herdr sessions require SSH, not ET,
-and a ds version that supports this option on both ends.
+Install Herdr on the session host. Remote Herdr sessions support SSH and ET
+and need a ds version that supports this option on both ends.
+ET uses the same remote shell startup handoff as tmux.
 Use Herdr itself for session administration. In Herdr mode,
 .B jq
 is used only to verify that a request from an existing pane targets its own session.
