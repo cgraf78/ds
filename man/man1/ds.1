@@ -70,28 +70,32 @@ Select the multiplexer explicitly. With
 the name selects a native Herdr TUI session, without applying a tmux profile.
 Without a session name, the session is named
 .BR ds .
-Install Herdr on the session host. Remote Herdr sessions support SSH and ET
+Install Herdr on the session host. Remote Herdr sessions support SSH, autossh, and ET
 and need a ds version that supports this option on both ends.
 ET uses the same remote shell startup handoff as tmux.
-Use Herdr itself for session administration. In Herdr mode,
+For one-shot Herdr operations, an autossh host uses plain SSH so the remote
+command is not replayed after a connection failure.
+Herdr commands that inspect the session inventory or verify the current pane require
 .B jq
-is used only to verify that a request from an existing pane targets its own session.
+on the session host.
 .PP
 Set
 .B DOTFILES_MUX=herdr
-to prefer Herdr for ordinary local creates and attaches outside tmux.
-The preference does not affect remote requests, SSH auto-attach, ET handoffs,
-or tmux management commands.
+to prefer Herdr for local session commands outside tmux. Unqualified remote
+requests and ordinary SSH auto-attach still use tmux. Use an explicit mux flag
+to override the preference or to select Herdr for a remote request.
 .TP
 .BR -l ", " --list
 List all sessions on the selected tmux server, including native tmux sessions.
+In Herdr, print the exact names of running native sessions, one per line.
 .TP
 .BR -k ", " --kill
-Kill the named session, or the current session when run inside tmux without a
-name.
+Stop the named session, or the current session when run inside a verified
+multiplexer pane without a name. In Herdr, this ends pane processes but
+preserves the saved layout.
 .TP
 .B --killall
-Kill only sessions with a session-local ds ownership marker.
+Tmux only. Kill only sessions with a session-local ds ownership marker.
 .TP
 .BI --target " name"
 Attach to an existing session or, with
@@ -99,7 +103,8 @@ Attach to an existing session or, with
 kill it. Interpret
 .I name
 literally, without creating a session, applying a profile, or interpreting it
-as a tmux target expression. Not a sharing option.
+as a tmux target expression. In Herdr the session must be running. Not a
+sharing option.
 .TP
 .BI -c ", --connect " method
 Override the connection method selected for a remote host.
@@ -122,7 +127,8 @@ Create or attach to the session and share it through the selected backend.
 .B --no-attach
 Prepare the session without attaching. With
 .BR --target ,
-require an existing session without attaching.
+require an existing session without attaching. Herdr supports only the
+existing-session check, not detached creation with this flag.
 .TP
 .BR -h ", " --help
 Show usage.
