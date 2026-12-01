@@ -100,6 +100,9 @@ default socket outside. They do not scan other sockets.
 ```bash
 ds --mux herdr                       # native Herdr session named ds
 ds --mux herdr work                  # native Herdr session named work
+ds --mux herdr -l                    # running sessions, one native name per line
+ds --mux herdr --target work.v2      # attach only, never create or restart
+ds --mux herdr -k work               # stop the server, keeping its saved layout
 ds --mux herdr work @myhost -c ssh   # the same name on another host
 ds --mux herdr work @myhost -c et    # the same session over Eternal Terminal
 ```
@@ -114,20 +117,34 @@ On first launch from your home directory, `ds` also labels Herdr's initial
 workspace `ds` instead of `~` when Python 3 is available. Existing workspaces
 and directory-based labels for projects are unchanged.
 
-Set `DOTFILES_MUX=herdr` in a local shell to make ordinary `ds` and `ds NAME`
-select Herdr there. This preference does not change a remote request, SSH
-auto-attach, ET handoff, a current tmux context, or tmux management commands.
-Use `--mux tmux` to select tmux explicitly. Remote Herdr supports SSH and ET.
+Set `DOTFILES_MUX=herdr` in a local shell to make `ds`, `ds -l`, and `ds -k`
+select Herdr there. A multiplexer pane defaults to its own backend. Use
+`--mux tmux` or `--mux herdr` to override. Unqualified remote requests and
+ordinary SSH auto-attach still use tmux. Remote Herdr commands require the
+explicit `--mux herdr` flag and support SSH, autossh, and ET.
+For a Herdr one-shot operation such as listing or stopping, an autossh host
+uses plain SSH so a dropped connection cannot replay the operation.
 When the host already selects ET, `ds --mux herdr work @myhost` works without
 `-c et`. ET uses the same shell-startup handoff as tmux, including the same
 requirements for the remote shell described below. Connect methods other
-than SSH and ET require an explicit `-c ssh` or `-c et` override for Herdr.
+than SSH, autossh, and ET require an explicit supported transport override.
 
-Inside a Herdr pane, a create-or-attach request for the verified current
-session is a no-op. Install `jq` on the session host for this check. To
-attach to another session, detach first and run `ds` from the outer shell.
-Use Herdr's native commands for listing, stopping, and deleting sessions.
-`--target`, `--no-attach`, sharing, and tmux-resurrect are tmux-only.
+Herdr's listing shows running servers, including those started outside `ds`.
+Use `herdr session list` to see stopped layouts too. Install `jq` on the
+session host for the inventory and pane-context checks. An untargeted
+`ds -k` stops the current session only from a verified Herdr pane. Stopping
+ends its live pane processes but does not delete the saved layout. A normal
+`ds NAME` can restart a stopped session. Use `--target NAME --no-attach` to
+check whether it is running without opening a client.
+
+Inside a Herdr pane, attaching to the verified current session is a no-op.
+Stock Herdr cannot move an attached client between named sessions from a
+pane. Detach, then run `ds NAME` from the outer shell. For an SSH or ET
+connection that exits on detach, reconnect with `ds --mux herdr NAME @HOST`.
+
+`--killall`, sharing, tmux profiles, and creating a detached server using bare
+`--no-attach` remain tmux-only. Herdr session commands do not silently fall
+back to tmux. `ds init` is shared, and `ds resurrect` stays a tmux hook.
 
 Remote commands (`@host`) need `ds` installed on the remote host:
 
@@ -162,8 +179,8 @@ eval "$(ds init zsh)"
 ```
 
 This provides Zsh completion plus the same SSH auto-attach behavior.
-Session name completion only queries local tmux, and does not offer local names
-after a remote `@host` has already been entered.
+Session name completion only queries the selected local multiplexer. It does
+not offer local names after a remote `@host` has already been entered.
 
 ### Auto-attach on SSH login
 
@@ -350,10 +367,11 @@ configuration directory (or bundled in `lib/plugins/`), defining
 | `autossh` | Auto-reconnecting SSH |
 | `et` | Eternal Terminal (persistent connection) |
 
-When `termnav` is on `PATH`, attaching through the built-in `ssh` method uses
-`termnav ssh` to preserve navigation back through the connection. Without
-Termnav it uses ordinary SSH. Remote management commands and `--no-attach`
-keep ordinary SSH; the `autossh` and `et` plugins keep their own transports.
+When `termnav` is on `PATH`, tmux attachment through the built-in `ssh`
+method uses `termnav ssh` to preserve navigation back through the connection.
+Without Termnav, or for management and `--no-attach`, the built-in method uses
+ordinary SSH. The `autossh` and `et` plugins use their own transports, except
+for the [one-shot Herdr operations](#herdr-tui) described above.
 
 ## Sharing
 

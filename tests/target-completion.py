@@ -49,6 +49,13 @@ args = sys.argv[1:]
 if program == "ds":
     with (root / "argv.jsonl").open("a") as log:
         print(json.dumps(args), file=log)
+elif program == "herdr" and args == ["session", "list", "--json"]:
+    print(json.dumps({"sessions": [
+        {"name": "redriver", "running": True},
+        {"name": "work.v2", "running": True},
+        {"name": "-helper", "running": True},
+        {"name": "stopped-one", "running": False},
+    ]}))
 else:
     if args == ["-u", "list-sessions", "-F", "#{session_name}"]:
         print(*(json.loads((root / "sessions.json").read_text())), sep="\\n")
@@ -76,8 +83,12 @@ class CompletionTest(unittest.TestCase):
             self.skipTest("bash is needed to emit ds init")
         with tempfile.TemporaryDirectory(prefix="ds-target-completion-") as temporary:
             root = Path(temporary)
+            tool_dirs = [temporary, str(Path(sys.executable).parent), os.defpath]
+            jq = shutil.which("jq")
+            if jq:
+                tool_dirs.append(str(Path(jq).parent))
             env = {
-                "PATH": os.pathsep.join((temporary, str(Path(sys.executable).parent), os.defpath)),
+                "PATH": os.pathsep.join(tool_dirs),
                 "HOME": temporary,
                 "XDG_CONFIG_HOME": str(root / "config"),
                 "XDG_STATE_HOME": str(root / "state"),
@@ -96,7 +107,7 @@ class CompletionTest(unittest.TestCase):
             (config / "profile.conf").write_text("dataprofile window echo\n")
             (config / "profile-scriptprofile.sh").touch()
             (config / "connect.conf").write_text("hostsample ssh hostname.example\n")
-            for name in ("tmux", "ds"):
+            for name in ("tmux", "herdr", "ds"):
                 program = root / name
                 program.write_text("#!/usr/bin/env python3\n" + MOCK_PROGRAM)
                 program.chmod(0o755)
@@ -219,6 +230,40 @@ class CompletionTest(unittest.TestCase):
                         ["--mux", "herdr", "datapro"],
                         ["--mux", "herdr", "@hostsample"],
                         ["--mux", "tmux", "--target", "space name"],
+                    ],
+                )
+
+    def test_herdr_names_and_options_follow_the_selected_backend(self) -> None:
+        if shutil.which("jq") is None:
+            self.skipTest("Herdr inventory requires jq")
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds --mux herdr red\t",
+                            "ds --mux herdr --li\t",
+                            "ds --mux herdr -k red\t",
+                            "ds --mux herdr --target work\t",
+                            "ds --mux herdr --target -he\t",
+                            "ds --mux herdr stop\t",
+                            "ds --mux herdr @remote red\t",
+                            "export DOTFILES_MUX=herdr",
+                            "ds red\t",
+                            "ds --mux tmux alpha\t",
+                        ],
+                    ),
+                    [
+                        ["--mux", "herdr", "redriver"],
+                        ["--mux", "herdr", "--list"],
+                        ["--mux", "herdr", "-k", "redriver"],
+                        ["--mux", "herdr", "--target", "work.v2"],
+                        ["--mux", "herdr", "--target", "-helper"],
+                        ["--mux", "herdr", "stop"],
+                        ["--mux", "herdr", "@remote", "red"],
+                        ["redriver"],
+                        ["--mux", "tmux", "alpha-native"],
                     ],
                 )
 

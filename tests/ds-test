@@ -8011,16 +8011,86 @@ _run_herdr_ds "$ds_cli" --mux herdr 'bad:name'
 _assert_exit "Herdr local: invalid session name exits before launching" 1 "$herdr_rc"
 _assert_eq "Herdr local: no native command on an invalid name" '' "$(cat "$herdr_log")"
 
-for herdr_op in '-l' '-k ds' '--killall' '--target ds' '--no-attach' '--share' '--unshare' \
-  '--share-via upterm' 'resurrect begin' 'init bash'; do
+for herdr_op in '--killall' '--no-attach' '--share' '--unshare' \
+  '--share-via upterm' 'resurrect begin'; do
   read -r -a herdr_args <<<"$herdr_op"
   _run_herdr_ds "$ds_cli" --mux herdr "${herdr_args[@]}"
   _assert_exit "Herdr local: explicit Herdr rejects $herdr_op" 1 "$herdr_rc"
   _assert_eq "Herdr local: $herdr_op never reaches a multiplexer" '' "$(cat "$herdr_log" "$TMUX_LOG")"
 done
 
+_run_herdr_ds "$ds_cli" --mux herdr init bash
+_assert_exit 'Herdr init: shell setup is shared by both multiplexers' 0 "$herdr_rc"
+_assert_eq 'Herdr init: shell setup never probes a multiplexer' '' "$(cat "$herdr_log" "$TMUX_LOG")"
+
+if command -v jq >/dev/null 2>&1; then
+  herdr_inventory='{"sessions":[
+    {"name":"default","running":false},
+    {"name":"ds","running":true,"socket_path":"/tmp/ds-test-herdr.sock"},
+    {"name":"project.v2","running":true,"socket_path":"/tmp/ds-test-herdr-project.sock"},
+    {"name":"-h","running":true,"socket_path":"/tmp/ds-test-herdr-dash.sock"},
+    {"name":"old","running":false}
+  ]}'
+  _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_inventory" DOTFILES_MUX=herdr "$ds_cli" -l
+  _assert_exit 'Herdr list: local preference lists active sessions' 0 "$herdr_rc"
+  _assert_eq 'Herdr list: exact running native names only' $'ds\nproject.v2\n-h' "$herdr_output"
+  _assert_eq 'Herdr list: does not inspect tmux' '' "$(cat "$TMUX_LOG")"
+
+  _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_inventory" DOTFILES_MUX=herdr \
+    "$ds_cli" --mux tmux -l
+  _assert_exit 'Herdr list: explicit tmux overrides local preference' 0 "$herdr_rc"
+  _assert_eq 'Herdr list: explicit tmux skips Herdr inventory' '' "$(cat "$herdr_log")"
+
+  _run_herdr_ds 'MOCK_HERDR_SESSIONS={"sessions":[]}' "$ds_cli" --mux herdr --list
+  _assert_exit 'Herdr list: empty inventory is successful' 0 "$herdr_rc"
+  _assert_contains 'Herdr list: empty inventory has a clear message' 'no active Herdr' "$herdr_output"
+
+  _run_herdr_ds 'MOCK_HERDR_SESSIONS={}' "$ds_cli" --mux herdr -l
+  _assert_exit 'Herdr list: malformed inventory is an error' 1 "$herdr_rc"
+
+  _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_inventory" "$ds_cli" --mux herdr --target project.v2
+  _assert_exit 'Herdr target: existing native name outside bare grammar attaches' 0 "$herdr_rc"
+  _assert_eq 'Herdr target: uses attach-only client mode' \
+    $'session list --json\n--session project.v2 client' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_inventory" "$ds_cli" --mux herdr --target old
+  _assert_exit 'Herdr target: stopped name is not restarted' 1 "$herdr_rc"
+  _assert_eq 'Herdr target: stopped lookup never launches a client' 'session list --json' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_inventory" "$ds_cli" --mux herdr --target ds --no-attach
+  _assert_exit 'Herdr target: existing-only no-attach checks without launching' 0 "$herdr_rc"
+  _assert_eq 'Herdr target: inventory is the only command for a check' 'session list --json' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_inventory" DOTFILES_MUX=herdr "$ds_cli" -k --target -h
+  _assert_exit 'Herdr kill: option-shaped native name is literal' 0 "$herdr_rc"
+  _assert_eq 'Herdr kill: stops the named server without deleting saved layout' \
+    $'session list --json\n--session -h server stop' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_inventory" "$ds_cli" --mux herdr -k DS
+  _assert_exit 'Herdr kill: case-only mismatch does not stop a server' 1 "$herdr_rc"
+  _assert_eq 'Herdr kill: case-only mismatch performs only inventory lookup' 'session list --json' "$(cat "$herdr_log")"
+
+  for herdr_leaf in herdr.sock herdr-client.sock; do
+    herdr_alias_fixture=$(_tmpdir)
+    ln -s "$herdr_alias_fixture/other.sock" "$herdr_alias_fixture/$herdr_leaf"
+    herdr_alias_inventory=$(jq -nc --arg socket "$herdr_alias_fixture/herdr.sock" \
+      '{sessions: [{name: "alias", running: true, socket_path: $socket}]}')
+    _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_alias_inventory" "$ds_cli" --mux herdr -k --target alias
+    _assert_exit "Herdr kill: refuses a $herdr_leaf alias" 1 "$herdr_rc"
+    _assert_eq 'Herdr kill: alias never reaches a stop' 'session list --json' "$(cat "$herdr_log")"
+  done
+
+  _run_herdr_ds "$ds_cli" --mux herdr -k
+  _assert_exit 'Herdr kill: outside a pane requires an explicit session' 1 "$herdr_rc"
+  _assert_eq 'Herdr kill: never guesses a default kill target' '' "$(cat "$herdr_log")"
+
+  _run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" --killall
+  _assert_exit 'Herdr killall: preference must not fall through to killing tmux' 1 "$herdr_rc"
+  _assert_eq 'Herdr killall: never queries either multiplexer' '' "$(cat "$herdr_log" "$TMUX_LOG")"
+fi
+
 if command -v jq >/dev/null; then
-  herdr_context=(HERDR_ENV=1 HERDR_SESSION=ds HERDR_PANE_ID=wA:pB HERDR_SOCKET_PATH=/tmp/ds-test-herdr.sock)
+  herdr_context=(TERM_PROGRAM=herdr HERDR_ENV=1 HERDR_SESSION=ds HERDR_PANE_ID=wA:pB HERDR_SOCKET_PATH=/tmp/ds-test-herdr.sock)
   _run_herdr_ds "${herdr_context[@]}" "$ds_cli"
   _assert_exit "Herdr pane: exact same-session attach is a no-op even without launch preference" 0 "$herdr_rc"
   _assert_eq "Herdr pane: exact context is queried but never attached again" \
@@ -8028,8 +8098,31 @@ if command -v jq >/dev/null; then
 
   _run_herdr_ds "${herdr_context[@]}" "$ds_cli" another
   _assert_exit "Herdr pane: different session cannot be attached while nested" 1 "$herdr_rc"
-  _assert_contains "Herdr pane: different session tells the user to detach" 'detach' "$herdr_output"
+  _assert_contains 'Herdr pane: different session tells the user how to retry' \
+    'Detach, then run: ds --mux herdr another' "$herdr_output"
   _assert_not_contains "Herdr pane: no attachment to another session" 'session attach' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "${herdr_context[@]}" "MOCK_HERDR_SESSIONS=$herdr_inventory" "$ds_cli" -k
+  _assert_exit 'Herdr pane: untargeted -k stops the verified current session' 0 "$herdr_rc"
+  _assert_eq 'Herdr pane: current-session stop is scoped to the verified name' \
+    $'--session ds status server --json\npane process-info --pane wA:pB\nsession list --json\n--session ds server stop' \
+    "$(cat "$herdr_log")"
+
+  _run_herdr_ds "${herdr_context[@]}" MOCK_HERDR_SOCKET=/tmp/different.sock "$ds_cli" -k
+  _assert_exit 'Herdr pane: stale socket cannot stop anything' 1 "$herdr_rc"
+  _assert_eq 'Herdr pane: stale socket never reaches a stop' '--session ds status server --json' "$(cat "$herdr_log")"
+
+  _run_herdr_ds "${herdr_context[@]}" TMUX=/tmp/inherited-tmux,1,0 \
+    "MOCK_HERDR_SESSIONS=$herdr_inventory" "$ds_cli" --list
+  _assert_exit 'Herdr pane: inherited tmux env does not misroute native list' 0 "$herdr_rc"
+  _assert_eq 'Herdr pane: active identity beats inherited tmux' 'session list --json' "$(cat "$herdr_log")"
+  _assert_eq 'Herdr pane: inherited tmux env is not queried' '' "$(cat "$TMUX_LOG")"
+
+  _run_herdr_ds "${herdr_context[@]}" TERM_PROGRAM=WezTerm DOTFILES_MUX=tmux MOCK_SESSIONS=ds "$ds_cli" -k ds
+  _assert_exit 'Herdr pane: a leaked context in a GUI does not redirect a tmux kill' 0 "$herdr_rc"
+  _assert_eq 'Herdr pane: leaked context never queries Herdr' '' "$(cat "$herdr_log")"
+  _assert_contains 'Herdr pane: leaked context leaves tmux as the selected backend' \
+    'kill-session' "$(cat "$TMUX_LOG")"
 
   _run_herdr_ds "${herdr_context[@]}" MOCK_HERDR_SOCKET=/tmp/different.sock "$ds_cli"
   _assert_exit "Herdr pane: stale socket is rejected" 1 "$herdr_rc"
@@ -8057,6 +8150,17 @@ _assert_exit "Herdr SSH: named session dispatch succeeds" 0 "$herdr_rc"
 _assert_contains "Herdr SSH: named native session crosses SSH unchanged" \
   '--mux\ herdr\ dev-next' "$(cat "$REMOTE_LOG")"
 
+_run_herdr_ds HERDR_ENV=1 "$ds_cli" --mux herdr -l @server1 -c ssh
+_assert_exit 'Herdr SSH: remote list is allowed from a local Herdr pane' 0 "$herdr_rc"
+_assert_contains 'Herdr SSH: list keeps the explicit mux on the peer' \
+  '--mux\ herdr\ -l' "$(cat "$REMOTE_LOG")"
+_assert_eq 'Herdr SSH: list never inspects local sessions' '' "$(cat "$herdr_log" "$TMUX_LOG")"
+
+_run_herdr_ds "$ds_cli" --mux herdr -k --target project.v2 @server1 -c ssh
+_assert_exit 'Herdr SSH: exact stop dispatches safely' 0 "$herdr_rc"
+_assert_contains 'Herdr SSH: stop sends the explicit mux, exact name, and action' \
+  '--mux\ herdr\ -k\ --target\ project.v2' "$(cat "$REMOTE_LOG")"
+
 _run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" dev @server1 -c ssh
 _assert_exit "Herdr SSH: the local preference cannot select a remote mux" 0 "$herdr_rc"
 _assert_contains "Herdr SSH: ordinary tmux attach still uses the existing relay" \
@@ -8073,6 +8177,7 @@ ln -s "$BASH" "$et_herdr_bin/bash"
 for et_herdr_tool in herdr tmux ssh et autossh termnav; do
   ln -s "$MOCK_BIN/$et_herdr_tool" "$et_herdr_bin/$et_herdr_tool"
 done
+if command -v jq >/dev/null 2>&1; then ln -s "$(command -v jq)" "$et_herdr_bin/jq"; fi
 et_herdr_provider="$et_herdr_fixture/herdr-attach.sh"
 et_herdr_provider_log="$et_herdr_fixture/provider.log"
 cat >"$et_herdr_provider" <<'MOCK'
@@ -8132,6 +8237,22 @@ for et_herdr_shell in bash zsh; do
   _assert_eq "Herdr ET ($et_herdr_shell): does not probe or start tmux on the peer" \
     '' "$(cat "$TMUX_LOG")"
   _assert_file_missing "Herdr ET ($et_herdr_shell): consumes the handoff" "$et_herdr_state/attach-next"
+
+  if [[ -x "$et_herdr_bin/jq" ]]; then
+    _run_herdr_ds MOCK_SSH_HANDOFF_STATE="$et_herdr_state" "$ds_cli" --mux herdr -l @server1 -c et
+    _assert_exit "Herdr ET ($et_herdr_shell): remote list dispatches" 0 "$herdr_rc"
+    _assert_eq "Herdr ET ($et_herdr_shell): list retains the explicit mux" \
+      $'--mux\nherdr\n-l' "$(cat "$et_herdr_state/attach-next")"
+    # shellcheck disable=SC2016 # The receiver shell expands its own first argument.
+    _attach_probe_pty "Herdr ET ($et_herdr_shell): list on remote login" '' /usr/bin/env \
+      "MOCK_HERDR_SESSIONS=$herdr_inventory" "${et_herdr_login[@]}" \
+      'source "$1"; exit 7' "$et_herdr_shell" "$et_herdr_fixture/$et_herdr_shell.init"
+    _assert_contains "Herdr ET ($et_herdr_shell): returns the peer's native session inventory" \
+      'project.v2' "$(cat "$attach_probe_dir/pty.out")"
+    _assert_eq "Herdr ET ($et_herdr_shell): remote list does not attach or run tmux" \
+      'session list --json' "$(cat "$herdr_log" "$TMUX_LOG")"
+    _assert_file_missing "Herdr ET ($et_herdr_shell): consumes management handoff" "$et_herdr_state/attach-next"
+  fi
 done
 
 printf '%s\n' 'herdr-et-test et' >"$CONF_DIR/connect-herdr-test.conf"
@@ -8148,6 +8269,21 @@ _assert_eq "ET: an ordinary request keeps its legacy tmux payload" \
   'SSH_STDIN[0]=ds' "$(grep '^SSH_STDIN\[' "$REMOTE_LOG")"
 
 _run_herdr_ds "$ds_cli" --mux herdr dev @server1 -c autossh
+_assert_exit 'Herdr autossh: interactive attach uses the bundled transport' 0 "$herdr_rc"
+_assert_contains 'Herdr autossh: connect runs the explicit remote mux command' \
+  '--mux\ herdr\ dev' "$(cat "$REMOTE_LOG")"
+_assert_contains 'Herdr autossh: interactive PTY behavior is preserved' \
+  'AUTOSSH_ARGS=-M0 server1 -t' "$(cat "$REMOTE_LOG")"
+
+for herdr_one_shot in '-l' '-k dev' '--target dev --no-attach'; do
+  read -r -a herdr_args <<<"$herdr_one_shot"
+  _run_herdr_ds "$ds_cli" --mux herdr "${herdr_args[@]}" @server1 -c autossh
+  _assert_exit "Herdr autossh: $herdr_one_shot uses one-shot SSH" 0 "$herdr_rc"
+  _assert_contains "Herdr autossh: $herdr_one_shot runs an SSH command" 'SSH_ARGS=-t -- server1' "$(cat "$REMOTE_LOG")"
+  _assert_not_contains 'Herdr autossh: one-shot operations cannot be replayed' 'AUTOSSH_ARGS' "$(cat "$REMOTE_LOG")"
+done
+
+_run_herdr_ds "$ds_cli" --mux herdr dev @server1 -c unsupported
 _assert_exit "Herdr: an unsupported transport still fails closed" 1 "$herdr_rc"
 _assert_eq "Herdr: unsupported transport does not connect" '' "$(cat "$REMOTE_LOG")"
 rm -f "$CONF_DIR/connect-herdr-test.conf"
