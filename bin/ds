@@ -1116,10 +1116,19 @@ _attach_herdr() {
     return 1
   fi
   # The attach parser treats the otherwise valid name "help" as help text.
+  local -a attach_argv=(herdr session attach "$SESSION")
   if [[ "$SESSION" == help ]]; then
-    exec herdr --session "$SESSION"
+    attach_argv=(herdr --session "$SESSION")
   fi
-  exec herdr session attach "$SESSION"
+  # The optional provider owns terminal-specific attachment metadata.
+  # Resolve it on the session host, after SSH or ET has delivered the attach.
+  local launcher
+  if [[ -t 0 && -t 1 ]] && command -v termnav >/dev/null 2>&1 &&
+    launcher=$(termnav asset-path lib/termnav/shell/herdr-attach.sh 2>/dev/null) &&
+    [[ "$launcher" == /* && -f "$launcher" && -x "$launcher" ]]; then
+    exec "$launcher" "${attach_argv[@]}"
+  fi
+  exec "${attach_argv[@]}"
 }
 
 # Resolve PROFILE from SESSION for session creation.

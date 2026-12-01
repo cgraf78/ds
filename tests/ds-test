@@ -7796,6 +7796,10 @@ cat >"$MOCK_BIN/termnav" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"$TERMNAV_LOG"
 [[ "${MOCK_TERMNAV_FAIL:-0}" == 0 ]] || exit 43
+if [[ $* == 'asset-path lib/termnav/shell/herdr-attach.sh' && -n ${MOCK_HERDR_ATTACH_ASSET:-} ]]; then
+    printf '%s\n' "$MOCK_HERDR_ATTACH_ASSET"
+    exit
+fi
 [[ "${1:-}" == ssh ]] || exit 44
 shift
 exec ssh "$@"
@@ -8013,6 +8017,14 @@ ln -s "$BASH" "$et_herdr_bin/bash"
 for et_herdr_tool in herdr tmux ssh et autossh termnav; do
   ln -s "$MOCK_BIN/$et_herdr_tool" "$et_herdr_bin/$et_herdr_tool"
 done
+et_herdr_provider="$et_herdr_fixture/herdr-attach.sh"
+et_herdr_provider_log="$et_herdr_fixture/provider.log"
+cat >"$et_herdr_provider" <<'MOCK'
+#!/bin/sh
+printf '%s\n' "$@" >"$MOCK_HERDR_ATTACH_LOG"
+exec "$@"
+MOCK
+chmod +x "$et_herdr_provider"
 for et_herdr_shell in bash zsh; do
   if [[ $et_herdr_shell == bash ]]; then
     et_herdr_shell_bin=$BASH
@@ -8040,6 +8052,7 @@ for et_herdr_shell in bash zsh; do
   et_herdr_login=(/usr/bin/env -u DS_SOURCED -u DS_SSH_AUTO_ATTACH -u SSH_TTY -u SSH_CONNECTION
     -u TMUX -u HERDR_ENV -u HERDR_PANE_ID -u NO_TMUX DOTFILES_MUX=tmux
     DS_STATE_DIR="$et_herdr_state"
+    MOCK_HERDR_ATTACH_ASSET="$et_herdr_provider" MOCK_HERDR_ATTACH_LOG="$et_herdr_provider_log"
     PATH="$et_herdr_bin:/usr/bin:/bin" "$et_herdr_shell_bin" "${et_herdr_shell_flags[@]}" -c)
   # A queued command for a different login must not consume this request.
   # shellcheck disable=SC2016 # The receiver shell expands the program.
@@ -8050,6 +8063,7 @@ for et_herdr_shell in bash zsh; do
     'UNCHANGED=[already-queued]' "$(cat "$attach_probe_dir/pty.out")"
   _assert_eq "Herdr ET ($et_herdr_shell): queued command never launches Herdr" '' "$(cat "$herdr_log")"
   _assert_file_exists "Herdr ET ($et_herdr_shell): queued command keeps the handoff" "$et_herdr_state/attach-next"
+  : >"$et_herdr_provider_log"
   # The ET process opens an interactive terminal without injecting input. Run
   # the emitted receiver and real peer ds on just such a disposable PTY.
   # shellcheck disable=SC2016 # The receiver shell expands its own first argument.
@@ -8057,6 +8071,8 @@ for et_herdr_shell in bash zsh; do
     'source "$1"; exit 7' "$et_herdr_shell" "$et_herdr_fixture/$et_herdr_shell.init"
   _assert_eq "Herdr ET ($et_herdr_shell): launches the exact named Herdr session once" \
     'session attach dev-next' "$(cat "$herdr_log")"
+  _assert_eq "Herdr ET ($et_herdr_shell): dispatches only the peer client through the terminal provider" \
+    $'herdr\nsession\nattach\ndev-next' "$(cat "$et_herdr_provider_log")"
   _assert_eq "Herdr ET ($et_herdr_shell): does not probe or start tmux on the peer" \
     '' "$(cat "$TMUX_LOG")"
   _assert_file_missing "Herdr ET ($et_herdr_shell): consumes the handoff" "$et_herdr_state/attach-next"
