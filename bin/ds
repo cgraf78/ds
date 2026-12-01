@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ds — connect to (or create) a tmux dev session, locally or on a remote host.
+# ds — connect to (or create) a dev session, locally or on a remote host.
 #
 # Usage: ds [session] [@host]          create or attach to a session
 #        ds -l [@host]                 list all sessions on the selected tmux server
@@ -78,6 +78,7 @@ fi
 ACTION="session"
 PROFILE=""
 SESSION=""
+MUX=""
 TARGET_LITERAL=0
 CONNECT_OVERRIDE=""
 HOST=""
@@ -132,6 +133,7 @@ _usage() {
   echo "       ds init <bash|zsh>            print shell integration snippet"
   echo ""
   echo "Options:"
+  echo "  --mux tmux|herdr      select a multiplexer (default: tmux)"
   echo "  -c, --connect METHOD   override connect method (ssh, autossh, et, ...)"
   echo "  -L, --forward LOCAL:REMOTE   forward local port to remote (repeatable, ssh -L shorthand)"
   echo "  -R, --reverse REMOTE:LOCAL   forward remote port to local (repeatable, ssh -R shorthand)"
@@ -143,6 +145,8 @@ _usage() {
   echo "or any arbitrary name (myproject). Arbitrary names use the default"
   echo "ds profile (plain tmux). Default session is 'ds'."
   echo "Bare session names may contain only letters, digits, dash and underscore."
+  echo "With Herdr, names select native sessions and no tmux profiles run."
+  echo "Set DOTFILES_MUX=herdr for local create-or-attach only. Remote Herdr uses SSH."
   echo ""
   echo "Examples:"
   echo "  ds                     start or attach to default 'ds' session"
@@ -152,6 +156,7 @@ _usage() {
   echo "  ds @nas                default session on remote host 'nas'"
   echo "  ds dev @nas            'dev' session on remote host"
   echo "  ds dev @nas -c et      remote session via eternal terminal"
+  echo "  ds --mux herdr dev @nas -c ssh   native Herdr session 'dev' over SSH"
   echo "  ds -l @nas             list sessions on remote host"
 }
 
@@ -1039,6 +1044,83 @@ _validate_session_name() {
   [[ "$1" =~ $_DS_BARE_SESSION_RE ]]
 }
 
+_inside_herdr() {
+  [[ ${HERDR_ENV:-} == 1 || -n ${HERDR_PANE_ID:-} ]]
+}
+
+# A launch preference must not reinterpret administrative commands or pick
+# the remote backend. A tmux pane also keeps its existing switch-client path.
+_resolve_mux() {
+  [[ -z "$MUX" ]] || return 0
+  MUX=tmux
+  if [[ -z "$HOST" && "$ACTION" == session && "$TARGET_LITERAL" == 0 &&
+    "$DS_NO_ATTACH" != 1 && -z "$DS_SHARE_VIA" && -z ${TMUX:-} ]] &&
+    { _inside_herdr || [[ ${DOTFILES_MUX:-} == herdr ]]; }; then
+    MUX=herdr
+  fi
+}
+
+# Prove that the current command descends from the pane's shell. Herdr can
+# omit the TTY in process-info, even for a live pane. BSD and Linux ps both
+# expose the parent PID without relying on the terminal name's spelling.
+_has_ancestor() {
+  local ancestor="$1" pid=$$ parent i
+  for ((i = 0; i < 16; i++)); do
+    parent=$(ps -o ppid= -p "$pid" 2>/dev/null) || return 1
+    [[ "$parent" =~ ^[[:space:]]*([1-9][0-9]*)[[:space:]]*$ ]] || return 1
+    parent="${BASH_REMATCH[1]}"
+    [[ "$parent" != 1 && "$parent" != "$pid" ]] || return 1
+    [[ "$parent" != "$ancestor" ]] || return 0
+    pid="$parent"
+  done
+  return 1
+}
+
+# Resolve the session name independently of the inherited socket override.
+# PID ancestry then prevents an inherited or reused pane ID authorizing this
+# request in a different shell.
+_herdr_current() {
+  local name="${HERDR_SESSION:-default}" socket="${HERDR_SOCKET_PATH:-}"
+  local pane="${HERDR_PANE_ID:-}" response owner
+  [[ ${HERDR_ENV:-} == 1 && "$socket" == /* && -n "$pane" ]] || return 1
+  _validate_session_name "$name" || return 1
+  if ! command -v jq >/dev/null 2>&1; then
+    printf 'ds: jq is required to verify the current Herdr pane\n' >&2
+    return 1
+  fi
+  response=$(herdr --session "$name" status server --json 2>/dev/null) || return 1
+  jq -e --arg socket "$socket" '.running == true and .socket == $socket' \
+    >/dev/null 2>&1 <<<"$response" || return 1
+  response=$(herdr pane process-info --pane "$pane" 2>/dev/null) || return 1
+  owner=$(jq -er --arg pane "$pane" \
+    '.result.process_info | select(.pane_id == $pane) | .shell_pid | select(type == "number" and . > 1)' \
+    2>/dev/null <<<"$response") || return 1
+  _has_ancestor "$owner" || return 1
+  printf '%s\n' "$name"
+}
+
+_attach_herdr() {
+  if ! command -v herdr >/dev/null 2>&1; then
+    printf 'ds: herdr is not on PATH on this host\n' >&2
+    return 127
+  fi
+  if _inside_herdr; then
+    local current
+    if ! current=$(_herdr_current); then
+      printf 'ds: cannot verify this Herdr pane; run ds from a shell outside Herdr\n' >&2
+      return 1
+    fi
+    [[ "$SESSION" != "$current" ]] || return 0
+    printf 'ds: detach from Herdr session %s before attaching to %s\n' "$current" "$SESSION" >&2
+    return 1
+  fi
+  # The attach parser treats the otherwise valid name "help" as help text.
+  if [[ "$SESSION" == help ]]; then
+    exec herdr --session "$SESSION"
+  fi
+  exec herdr session attach "$SESSION"
+}
+
 # Resolve PROFILE from SESSION for session creation.
 # SESSION is a profile name (dev), a profile-instance (dev-work), or empty
 # (defaults to the "ds" session with ds profile).
@@ -1407,21 +1489,23 @@ _ds_completion_sessions() {
     done < <(command tmux -u list-sessions -F "$format" 2>/dev/null)
 }
 
-# Set the caller's target_mode and remote from the words before the cursor.
+# Set the caller's target_mode, mux, and remote from the words before the cursor.
 # Consumed values are inert even when they look like options or hosts.
 _ds_completion_target_mode() {
     local arg value_for=
     target_mode=option
     remote=0
+    mux=
     for arg; do
         if [[ -n "$value_for" ]]; then
             [[ "$value_for" != --target ]] || target_mode=none
+            [[ "$value_for" != --mux ]] || mux="$arg"
             value_for=
             continue
         fi
         case "$arg" in
             --share-via) target_mode=none; value_for="$arg" ;;
-            --target|-c|--connect|-L|--forward|-R|--reverse) value_for="$arg" ;;
+            --mux|--target|-c|--connect|-L|--forward|-R|--reverse) value_for="$arg" ;;
             init|resurrect|-l|--list|--share|--unshare|--killall) target_mode=none ;;
             @?*) remote=1 ;;
             @|-*) ;;
@@ -1429,10 +1513,16 @@ _ds_completion_target_mode() {
         esac
     done
     if [[ "$value_for" == --target ]]; then
-        if [[ "$target_mode" == option ]]; then target_mode=literal
+        if [[ "$target_mode" == option && "$mux" != herdr ]]; then target_mode=literal
         else target_mode=blocked
         fi
+    elif [[ "$value_for" == --mux ]]; then
+        target_mode=mux
     fi
+}
+
+_ds_completion_herdr_options() {
+    printf '%s\n' --mux --connect --forward --reverse --help
 }
 INIT_EOF
 }
@@ -1472,7 +1562,7 @@ INIT_EOF
 fi
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
-      printf 'if [[ $- == *i* && -z "${TMUX:-}" && -z "${NO_TMUX:-}" && -f "$_ds_f" ]] && ! %s; then\n' \
+      printf 'if [[ $- == *i* && -z "${TMUX:-}" && "${HERDR_ENV:-}" != 1 && -z "${NO_TMUX:-}" && -f "$_ds_f" ]] && ! %s; then\n' \
         "$(_init_queued_probe "$shell")"
       cat <<'INIT_EOF'
     _ds_args=()
@@ -1481,7 +1571,7 @@ INIT_EOF
     done < "$_ds_f"
     command rm -f "$_ds_f"
 INIT_EOF
-      echo "    ((\${#_ds_args[@]} == 0)) || DS_SHELL_NAME=$shell exec ds \"\${_ds_args[@]}\""
+      echo "    ((\${#_ds_args[@]} == 0)) || DS_SHELL_NAME=$shell exec ds --mux tmux \"\${_ds_args[@]}\""
       cat <<'INIT_EOF'
 fi
 unset _ds_f _ds_arg _ds_args
@@ -1491,10 +1581,10 @@ unset _ds_f _ds_arg _ds_args
 # DS_SSH_AUTO_ATTACH=ds      → attach to default "ds" session
 # DS_SSH_AUTO_ATTACH=dev     → attach to "dev" session
 # NO_TMUX=1                  → skip auto-attach for this login
-if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && $- == *i* && -n "$SSH_CONNECTION" && -z "$NO_TMUX" && -n "${SSH_TTY:-}" ]] && command -v tmux &>/dev/null; then
+if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && $- == *i* && -n "$SSH_CONNECTION" && -z "$NO_TMUX" && -n "${SSH_TTY:-}" ]] && command -v tmux &>/dev/null; then
 INIT_EOF
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
-      echo "        DS_SHELL_NAME=$shell exec ds \"\$DS_SSH_AUTO_ATTACH\""
+      echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \"\$DS_SSH_AUTO_ATTACH\""
       cat <<'INIT_EOF'
     fi
 fi
@@ -1585,7 +1675,7 @@ _ds_completion_bash_literal() {
 }
 
 _ds() {
-    local cur prev raw target_mode remote
+    local cur prev raw target_mode mux remote
     local -a completed
     cur="${2-${COMP_WORDS[COMP_CWORD]:-}}"
     prev="${COMP_WORDS[COMP_CWORD-1]:-}"
@@ -1602,11 +1692,18 @@ INIT_EOF
     fi
     _ds_completion_target_mode "${completed[@]:1}"
     case "$target_mode" in
+        mux)
+            COMPREPLY=($(compgen -W "tmux herdr" -- "$cur"))
+            return ;;
         literal)
             [[ "$remote" == 1 ]] || _ds_completion_bash_literal "$raw" "$cur"
             return ;;
         blocked) return ;;
     esac
+    if [[ "$mux" == herdr && "$cur" != @* ]]; then
+        COMPREPLY=($(compgen -W "$(_ds_completion_herdr_options)" -- "$cur"))
+        return
+    fi
 
     # resurrect is a standalone hook command: `ds resurrect save FILE`,
     # `ds resurrect begin`, or `ds resurrect restore [FILE]`. Only its
@@ -1656,7 +1753,7 @@ INIT_EOF
     fi
 
     local -a choices=(--list --kill --killall --share --unshare --no-attach
-        --connect --forward --reverse --share-via init resurrect --help)
+        --connect --forward --reverse --share-via init resurrect --help --mux)
     [[ "$target_mode" == option ]] && choices+=(--target)
     local f pname candidate
     for f in "$conf_dir"/$profile_script_glob; do
@@ -1711,7 +1808,7 @@ INIT_EOF
 fi
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
-      printf 'if [[ -o interactive && -z "${TMUX:-}" && -z "${NO_TMUX:-}" && -f "$_ds_f" ]] && ! %s; then\n' \
+      printf 'if [[ -o interactive && -z "${TMUX:-}" && "${HERDR_ENV:-}" != 1 && -z "${NO_TMUX:-}" && -f "$_ds_f" ]] && ! %s; then\n' \
         "$(_init_queued_probe "$shell")"
       cat <<'INIT_EOF'
     _ds_args=()
@@ -1720,7 +1817,7 @@ INIT_EOF
     done < "$_ds_f"
     command rm -f "$_ds_f"
 INIT_EOF
-      echo "    ((\${#_ds_args[@]} == 0)) || DS_SHELL_NAME=$shell exec ds \"\${_ds_args[@]}\""
+      echo "    ((\${#_ds_args[@]} == 0)) || DS_SHELL_NAME=$shell exec ds --mux tmux \"\${_ds_args[@]}\""
       cat <<'INIT_EOF'
 fi
 unset _ds_f _ds_arg _ds_args _ds_ready
@@ -1730,10 +1827,10 @@ unset _ds_f _ds_arg _ds_args _ds_ready
 # DS_SSH_AUTO_ATTACH=ds      → attach to default "ds" session
 # DS_SSH_AUTO_ATTACH=dev     → attach to "dev" session
 # NO_TMUX=1                  → skip auto-attach for this login
-if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && -o interactive && -n "$SSH_CONNECTION" && -z "$NO_TMUX" && -n "${SSH_TTY:-}" ]] && command -v tmux >/dev/null 2>&1; then
+if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && -o interactive && -n "$SSH_CONNECTION" && -z "$NO_TMUX" && -n "${SSH_TTY:-}" ]] && command -v tmux >/dev/null 2>&1; then
 INIT_EOF
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
-      echo "        DS_SHELL_NAME=$shell exec ds \"\$DS_SSH_AUTO_ATTACH\""
+      echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \"\$DS_SSH_AUTO_ATTACH\""
       cat <<'INIT_EOF'
     fi
 fi
@@ -1747,7 +1844,7 @@ _ds() {
     local prev="${words[CURRENT-1]:-}"
     local cur="${words[CURRENT]:-}"
     local -a sessions hosts profiles options shells
-    local f name _conn pname target_mode mode remote
+    local f name _conn pname target_mode mux mode remote
 
 INIT_EOF
       _emit_completion_file_contract "    "
@@ -1767,10 +1864,14 @@ INIT_EOF
         init
         resurrect
         --help
+        --mux
     )
 
     _ds_completion_target_mode "${(@Q)words[2,CURRENT-1]}"
     case "$target_mode" in
+        mux)
+            compadd -- tmux herdr
+            return ;;
         literal)
             [[ "$remote" != 1 ]] || return
             sessions=(${(f)"$(_ds_completion_sessions literal)"})
@@ -1778,6 +1879,11 @@ INIT_EOF
             return ;;
         blocked) return ;;
     esac
+    if [[ "$mux" == herdr && "$cur" != @* ]]; then
+        options=(${(f)"$(_ds_completion_herdr_options)"})
+        compadd -- "${options[@]}"
+        return
+    fi
 
     # resurrect is a standalone hook command: `ds resurrect save FILE`,
     # `ds resurrect begin`, or `ds resurrect restore [FILE]`. Only its
@@ -1868,12 +1974,16 @@ _remote_ds_command() {
   # shellcheck disable=SC2016 # These variables expand in the remote login shell.
   printf '%s' \
     'remote_ds=$(command -v ds 2>/dev/null) && [ -x "$remote_ds" ] || { printf "%s\n" "ds: not found on remote PATH" >&2; exit 127; }; ' \
-    "exec \"\$remote_ds\" ${args_q}"
+    "export DOTFILES_MUX=tmux; exec \"\$remote_ds\" ${args_q}"
 }
 
 _remote() {
   lookup_host "$HOST"
   [[ -n "$CONNECT_OVERRIDE" ]] && CONNECT="$CONNECT_OVERRIDE"
+  if [[ "$MUX" == herdr && "$CONNECT" != ssh && "$CONNECT" != - ]]; then
+    printf 'ds: remote Herdr sessions require SSH; add -c ssh (selected: %s)\n' "$CONNECT" >&2
+    exit 1
+  fi
 
   # Build the remote ds command args.
   local args=()
@@ -1899,6 +2009,7 @@ _remote() {
         remote_session="${SESSION:-ds}"
       fi
       plugin_session="$remote_session"
+      [[ "$MUX" == herdr ]] && args+=(--mux herdr)
       args+=("$remote_session")
       [[ -n "${DS_SHARE_VIA:-}" ]] && args+=("--share-via" "$DS_SHARE_VIA")
       [[ "$DS_NO_ATTACH" == "1" ]] && args+=("--no-attach")
@@ -1947,7 +2058,7 @@ _remote() {
       # Scripts do not inherit the interactive shell's `ssh` wrapper. Opt in
       # here for attached sessions so nested tmux can navigate back through
       # Termnav's parent relay, without requiring Termnav for ordinary SSH.
-      if [[ "$ACTION" == session && "$DS_NO_ATTACH" != 1 ]] &&
+      if [[ "$MUX" != herdr && "$ACTION" == session && "$DS_NO_ATTACH" != 1 ]] &&
         command -v termnav >/dev/null 2>&1; then
         ssh_cmd=(termnav ssh)
       fi
@@ -1979,6 +2090,16 @@ fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --mux)
+      case "${2:-}" in
+        tmux | herdr) MUX="$2" ;;
+        *)
+          echo "ds: --mux requires tmux or herdr" >&2
+          exit 1
+          ;;
+      esac
+      shift 2
+      ;;
     -c | --connect)
       [[ $# -ge 2 ]] || {
         echo "ds: $1 requires an argument" >&2
@@ -2182,6 +2303,25 @@ fi
 if [[ ${#R_FORWARDS[@]} -gt 0 && -z "$HOST" ]]; then
   echo "ds: -R requires a remote host (@host)" >&2
   exit 1
+fi
+
+_resolve_mux
+if [[ "$MUX" == herdr ]]; then
+  if [[ "$ACTION" != session || "$TARGET_LITERAL" == 1 ||
+    "$DS_NO_ATTACH" == 1 || -n "$DS_SHARE_VIA" ]]; then
+    echo "ds: Herdr supports create-or-attach only; use native herdr commands to manage sessions" >&2
+    exit 1
+  fi
+  SESSION="${SESSION:-ds}"
+  if [[ -z "$HOST" ]]; then
+    _attach_herdr
+  elif _inside_herdr; then
+    echo "ds: detach from Herdr before attaching to a remote Herdr session" >&2
+    exit 1
+  else
+    _remote
+  fi
+  exit $?
 fi
 
 # Resolve session/profile depending on the action

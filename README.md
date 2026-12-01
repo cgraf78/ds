@@ -5,9 +5,10 @@
 [![Bash](https://img.shields.io/badge/bash-%3E%3D4.0-blue)](#install)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey)](#install)
 
-`ds` creates and attaches tmux dev sessions, here or on another host, with one
-command (`ds dev`, `ds dev @myhost`). Remote use needs `ds` installed on both
-ends. Profiles, connection methods, and share backends are all pluggable.
+`ds` creates and attaches dev sessions, here or on another host, with one
+command (`ds dev`, `ds dev @myhost`). tmux is the default. Herdr TUI is an
+opt-in alternative. Remote use needs `ds` installed on both ends. tmux profiles,
+connection methods, and share backends are all pluggable.
 
 Unlike tmuxinator or tmuxp, `ds` needs no YAML file per project: a layout is a
 small shell function or a one-line data row. Unlike sesh or tmux-sessionizer,
@@ -93,6 +94,33 @@ add a `ds` profile or status settings.
 (including restored or legacy managed sessions). Listing and targeting use
 one tmux server at a time, normally the current socket inside tmux and the
 default socket outside. They do not scan other sockets.
+
+### Herdr TUI
+
+```bash
+ds --mux herdr                       # native Herdr session named ds
+ds --mux herdr work                  # native Herdr session named work
+ds --mux herdr work @myhost -c ssh   # the same name on another host
+```
+
+Install the standalone `herdr` TUI on the host that will run the session.
+For a remote session, both ends need a `ds` version that supports `--mux`.
+The SSH client does not need Herdr. `ds` delegates create-or-attach to
+Herdr itself, so reconnecting preserves the session's existing workspaces,
+tabs, and panes. No tmux profile is applied, even if the name matches one.
+Bare `ds` with Herdr selected names the session `ds`, not Herdr's `default`.
+
+Set `DOTFILES_MUX=herdr` in a local shell to make ordinary `ds` and `ds NAME`
+select Herdr there. This preference does not change a remote request, SSH
+auto-attach, ET handoff, a current tmux context, or tmux management commands.
+Use `--mux tmux` to select tmux explicitly. Remote Herdr requires SSH. If a
+host normally uses ET or a different transport, add `-c ssh`.
+
+Inside a Herdr pane, a create-or-attach request for the verified current
+session is a no-op. Install `jq` on the session host for this check. To
+attach to another session, detach first and run `ds` from the outer shell.
+Use Herdr's native commands for listing, stopping, and deleting sessions.
+`--target`, `--no-attach`, sharing, and tmux-resurrect are tmux-only.
 
 Remote commands (`@host`) need `ds` installed on the remote host:
 
