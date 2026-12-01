@@ -146,7 +146,7 @@ _usage() {
   echo "ds profile (plain tmux). Default session is 'ds'."
   echo "Bare session names may contain only letters, digits, dash and underscore."
   echo "With Herdr, names select native sessions and no tmux profiles run."
-  echo "Set DOTFILES_MUX=herdr for local create-or-attach only. Remote Herdr uses SSH."
+  echo "Set DOTFILES_MUX=herdr for local create-or-attach only. Remote Herdr uses SSH or ET."
   echo ""
   echo "Examples:"
   echo "  ds                     start or attach to default 'ds' session"
@@ -157,6 +157,7 @@ _usage() {
   echo "  ds dev @nas            'dev' session on remote host"
   echo "  ds dev @nas -c et      remote session via eternal terminal"
   echo "  ds --mux herdr dev @nas -c ssh   native Herdr session 'dev' over SSH"
+  echo "  ds --mux herdr dev @nas -c et    native Herdr session 'dev' over ET"
   echo "  ds -l @nas             list sessions on remote host"
 }
 
@@ -1980,8 +1981,9 @@ _remote_ds_command() {
 _remote() {
   lookup_host "$HOST"
   [[ -n "$CONNECT_OVERRIDE" ]] && CONNECT="$CONNECT_OVERRIDE"
-  if [[ "$MUX" == herdr && "$CONNECT" != ssh && "$CONNECT" != - ]]; then
-    printf 'ds: remote Herdr sessions require SSH; add -c ssh (selected: %s)\n' "$CONNECT" >&2
+  if [[ "$MUX" == herdr && "$CONNECT" != ssh && "$CONNECT" != et && "$CONNECT" != - ]]; then
+    printf 'ds: remote Herdr sessions support SSH and ET; use -c ssh or -c et (selected: %s)\n' \
+      "$CONNECT" >&2
     exit 1
   fi
 
@@ -2009,6 +2011,8 @@ _remote() {
         remote_session="${SESSION:-ds}"
       fi
       plugin_session="$remote_session"
+      # The ET login hook prepends its tmux default before the recorded argv.
+      # A later explicit --mux wins without changing legacy tmux handoffs.
       [[ "$MUX" == herdr ]] && args+=(--mux herdr)
       args+=("$remote_session")
       [[ -n "${DS_SHARE_VIA:-}" ]] && args+=("--share-via" "$DS_SHARE_VIA")
