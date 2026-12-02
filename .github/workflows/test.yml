@@ -17,22 +17,9 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e9c539904ca43843e65f36b8b8d729db21007cd5
-    with:
-      matrix-set: full
-      profiles: base,openssh-netcat-lsof,procps,python,tmux-pinned,zsh
-      shellcheck-inventory-path: .github/shellcheck-files.txt
-      termux-profiles: base
-      test-command: |-
-        set -euo pipefail
-        test "$(command -v tmux)" = "$CI_TMUX_PINNED_BIN"
-        DS_SKIP_SHELLCHECK=1 bash tests/ds-ci
-      termux-command: |-
-        set -euo pipefail
-        echo "Running installer integration"
-        bash tests/install-test
-        echo "Running ds help smoke"
-        timeout 30 bash bin/ds --help
+    # Preserve the protected `shell / Required` name while also gating on
+    # ds-specific integration tests alongside the shared portability matrix.
+    uses: ./.github/workflows/_shell-required.yml
 
   actions-sync:
     name: cgraf78/actions sync

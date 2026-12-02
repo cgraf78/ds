@@ -1,0 +1,106 @@
+name: DS Required CI
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e9c539904ca43843e65f36b8b8d729db21007cd5
+    with:
+      matrix-set: full
+      profiles: base,openssh-netcat-lsof,procps,python,tmux-pinned,zsh
+      shellcheck-inventory-path: .github/shellcheck-files.txt
+      termux-profiles: base
+      test-command: |-
+        set -euo pipefail
+        test "$(command -v tmux)" = "$CI_TMUX_PINNED_BIN"
+        DS_SKIP_SHELLCHECK=1 bash tests/ds-ci
+      termux-command: |-
+        set -euo pipefail
+        echo "Running installer integration"
+        bash tests/install-test
+        echo "Running ds help smoke"
+        timeout 30 bash bin/ds --help
+
+  screenshot-paste:
+    name: Herdr screenshot paste over ET
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cgraf78/termnav
+          ref: b21d146f8ff55bf236b89c90870272f183bc43b5
+          path: .ci-deps/termnav
+          persist-credentials: false
+      - name: Install pinned WezTerm
+        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@e9c539904ca43843e65f36b8b8d729db21007cd5
+        with:
+          matrix-name: Ubuntu
+          profiles: wezterm-pinned
+      - name: Install GUI and transport prerequisites
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            fonts-dejavu-core libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri \
+            libcurl4t64 libprotobuf32t64 libsodium23 libutempter0 netcat-openbsd \
+            openssh-server socat xauth xclip xvfb
+          sudo install -d -m 0755 /run/sshd
+      - name: Stage Eternal Terminal and the managed Herdr build
+        shell: bash
+        run: |
+          fetch() {
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$2" "$1"
+          }
+          # Extract the upstream Noble package without installing its service.
+          et_package="$RUNNER_TEMP/et.deb"
+          fetch https://ppa.launchpadcontent.net/jgmath2000/et/ubuntu/pool/main/e/et/et_7.1.1-noble1_amd64.deb "$et_package"
+          printf '%s  %s\n' 88a80052002d833b5384679c1a841380972280ca8a0c9f7a9287c5ca061c5d54 "$et_package" | sha256sum --check
+          dpkg-deb -x "$et_package" "$RUNNER_TEMP/et"
+
+          # Follow the fleet's Herdr lock, just as Termnav's PTY test does.
+          lock="$RUNNER_TEMP/herdr-build.lock"
+          herdr="$RUNNER_TEMP/herdr"
+          fetch https://raw.githubusercontent.com/cgraf78/dotfiles/main/.config/shdeps/hooks.d/herdr-build.lock "$lock"
+          read -r version repo tag extra < "$lock"
+          case "$repo" in
+            cgraf78/herdr-builds | herdrdev/herdr) ;;
+            *) exit 1 ;;
+          esac
+          [[ -z "$extra" && "$version" =~ ^v[0-9A-Za-z.+-]+$ && "$tag" =~ ^v[0-9A-Za-z.+-]+$ ]]
+          checksum=$(awk '$1 == "linux-x86_64" && NF == 2 { print $2 }' "$lock")
+          [[ "$checksum" =~ ^[0-9a-f]{64}$ ]]
+          fetch "https://github.com/$repo/releases/download/$tag/herdr-linux-x86_64" "$herdr"
+          printf '%s  %s\n' "$checksum" "$herdr" | sha256sum --check
+          chmod u+x "$herdr"
+          test "$("$herdr" --version)" = "herdr ${version#v}"
+      - name: Paste a real X11 clipboard image after an ET outage
+        shell: bash
+        run: |
+          python3 tests/herdr-paste-e2e.py \
+            --herdr "$RUNNER_TEMP/herdr" --wezterm-gui "$CI_WEZTERM_PINNED_GUI" \
+            --et-bin "$RUNNER_TEMP/et/usr/bin" --sshd /usr/sbin/sshd \
+            --termnav .ci-deps/termnav/lib/termnav/wezterm
+
+  required:
+    name: Required
+    if: ${{ always() }}
+    needs: [matrix, screenshot-paste]
+    runs-on: ubuntu-24.04
+    env:
+      MATRIX_RESULT: ${{ needs.matrix.result }}
+      SCREENSHOT_PASTE_RESULT: ${{ needs.screenshot-paste.result }}
+    steps:
+      - name: Require the portable matrix and live screenshot paste
+        shell: bash
+        run: |-
+          printf 'Portable matrix: %s\nHerdr screenshot paste: %s\n' \
+            "$MATRIX_RESULT" "$SCREENSHOT_PASTE_RESULT"
+          test "$MATRIX_RESULT" = success
+          test "$SCREENSHOT_PASTE_RESULT" = success

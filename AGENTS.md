@@ -59,6 +59,11 @@ State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
   the executable required by the Linux and macOS runs.
   Follow the [managed tmux update procedure](https://github.com/cgraf78/actions/blob/main/docs/workflow-api.md#updating-the-managed-tmux-build).
 - Termux: `bash tests/install-test` plus `timeout 30 bash bin/ds --help`.
+- The protected `shell / Required` check in `_shell-required.yml` requires
+  both the shared shell matrix and `tests/herdr-paste-e2e.py`. The Ubuntu
+  E2E uses Xvfb, a real clipboard and WezTerm, the Termnav paste action,
+  and the managed Herdr build over private OpenSSH and ET processes. It
+  covers both ET stdio and loopback forwarding after a forced disconnect.
 - `tests/ds-test` sources the checked-in `examples/`, so keep them valid.
 
 ## Test isolation
@@ -88,9 +93,9 @@ State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
   `.github/cgraf78-actions.lock`.
 - `.github/cgraf78-actions.lock` and every `uses: cgraf78/actions/...@sha`
   move together, only via `consumer-ci/sync.sh`.
-- `tests/ds-test` pins workflow text (`test.yml`, the `actions-sync`
-  job, `retry-infrastructure.yml`, `dependabot-automerge.yml`) and the
-  lock SHA; edit it together with them.
+- `tests/ds-test` pins workflow text (`test.yml`, `_shell-required.yml`,
+  the `actions-sync` job, `retry-infrastructure.yml`,
+  `dependabot-automerge.yml`) and the lock SHA; edit it together with them.
 - `retry-infrastructure.yml` keys on the workflow name `Tests`; don't rename it.
 
 ## Release
