@@ -8161,11 +8161,17 @@ _assert_exit 'Herdr SSH: exact stop dispatches safely' 0 "$herdr_rc"
 _assert_contains 'Herdr SSH: stop sends the explicit mux, exact name, and action' \
   '--mux\ herdr\ -k\ --target\ project.v2' "$(cat "$REMOTE_LOG")"
 
-_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" dev @server1 -c ssh
-_assert_exit "Herdr SSH: the local preference cannot select a remote mux" 0 "$herdr_rc"
+_run_herdr_ds DOTFILES_MUX=herdr TMUX=/tmp/local-tmux,1,0 "$ds_cli" dev @server1 -c ssh
+_assert_exit 'Herdr SSH: remote attach honors the preference even from a local tmux pane' 0 "$herdr_rc"
+_assert_contains 'Herdr SSH: preference becomes an explicit mux on the peer' \
+  '--mux\ herdr\ dev' "$(cat "$REMOTE_LOG")"
+_assert_eq 'Herdr SSH: preferred attach does not use the tmux relay' '' "$(cat "$TERMNAV_LOG")"
+
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" --mux tmux dev @server1 -c ssh
+_assert_exit 'Herdr SSH: explicit tmux still wins over the preference' 0 "$herdr_rc"
 _assert_contains "Herdr SSH: ordinary tmux attach still uses the existing relay" \
   $'ssh\n-t\n--\nserver1\n' "$(cat "$TERMNAV_LOG")"
-_assert_not_contains "Herdr SSH: local preference does not enter the remote command" \
+_assert_not_contains 'Herdr SSH: explicit tmux never sends a Herdr token' \
   '--mux\ herdr' "$(cat "$REMOTE_LOG")"
 
 et_herdr_fixture=$(_tmpdir)
@@ -8197,9 +8203,9 @@ for et_herdr_shell in bash zsh; do
   fi
   DS_STATE_DIR="$et_herdr_state" env -u DS_SOURCED "$ds_cli" init "$et_herdr_shell" \
     >"$et_herdr_fixture/$et_herdr_shell.init"
-  _run_herdr_ds MOCK_SSH_HANDOFF_STATE="$et_herdr_state" "$ds_cli" \
-    --mux herdr dev-next @server1 -c et -L 8001:8000 -R 9000:9001
-  _assert_exit "Herdr ET ($et_herdr_shell): dispatch succeeds" 0 "$herdr_rc"
+  _run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_HANDOFF_STATE="$et_herdr_state" "$ds_cli" \
+    dev-next @server1 -c et -L 8001:8000 -R 9000:9001
+  _assert_exit "Herdr ET ($et_herdr_shell): dispatch with preference succeeds" 0 "$herdr_rc"
   _assert_eq "Herdr ET ($et_herdr_shell): writes the selected mux and exact session on the peer" \
     $'--mux\nherdr\ndev-next' "$(cat "$et_herdr_state/attach-next" 2>/dev/null || true)"
   _assert_eq "Herdr ET ($et_herdr_shell): opens ET with only the original forwarding argv" \
@@ -8264,9 +8270,27 @@ _assert_contains "Herdr ET: connects without an explicit transport flag" \
   'ET_ARGS=herdr-et-test' "$(cat "$REMOTE_LOG")"
 
 _run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_READ_STDIN=1 "$ds_cli" @herdr-et-test
-_assert_exit "ET: the local preference does not change an ordinary remote request" 0 "$herdr_rc"
-_assert_eq "ET: an ordinary request keeps its legacy tmux payload" \
+_assert_exit 'Herdr ET: preference selects the default session without flags' 0 "$herdr_rc"
+_assert_eq 'Herdr ET: bare remote attach sends the Herdr mux and native ds name' \
+  $'SSH_STDIN[0]=--mux\nSSH_STDIN[1]=herdr\nSSH_STDIN[2]=ds' "$(grep '^SSH_STDIN\[' "$REMOTE_LOG")"
+_assert_contains 'Herdr ET: preference does not change the host transport' 'ET_ARGS=herdr-et-test' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds DOTFILES_MUX=herdr HERDR_ENV=1 MOCK_SSH_READ_STDIN=1 "$ds_cli" @herdr-et-test
+_assert_exit 'Herdr ET: preferred attach still refuses nested Herdr' 1 "$herdr_rc"
+_assert_eq 'Herdr ET: refused nested attach does not contact the host' '' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds DOTFILES_MUX=tmux MOCK_SSH_READ_STDIN=1 "$ds_cli" @herdr-et-test
+_assert_exit 'ET: tmux preference uses the existing transport' 0 "$herdr_rc"
+_assert_eq 'ET: tmux preference keeps the legacy payload' \
   'SSH_STDIN[0]=ds' "$(grep '^SSH_STDIN\[' "$REMOTE_LOG")"
+
+for et_one_shot in '-l' '-k dev' '--no-attach' '--share-via upterm'; do
+  read -r -a et_args <<<"$et_one_shot"
+  _run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_READ_STDIN=1 "$ds_cli" "${et_args[@]}" @herdr-et-test
+  _assert_exit "Herdr preference: remote $et_one_shot keeps the default path" 0 "$herdr_rc"
+  _assert_not_contains "Herdr preference: remote $et_one_shot needs explicit mux selection" \
+    'SSH_STDIN[0]=--mux' "$(cat "$REMOTE_LOG")"
+done
 
 _run_herdr_ds "$ds_cli" --mux herdr dev @server1 -c autossh
 _assert_exit 'Herdr autossh: interactive attach uses the bundled transport' 0 "$herdr_rc"

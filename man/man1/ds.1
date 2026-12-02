@@ -81,9 +81,12 @@ on the session host.
 .PP
 Set
 .B DOTFILES_MUX=herdr
-to prefer Herdr for local session commands outside tmux. Unqualified remote
-requests and ordinary SSH auto-attach still use tmux. Use an explicit mux flag
-to override the preference or to select Herdr for a remote request.
+on the initiating machine to prefer Herdr for local session commands outside
+tmux and for remote attaches such as
+.BR "ds @nas" .
+The host's configured transport is unchanged. Plain SSH auto-attach and
+unqualified remote management still use tmux. An explicit mux flag overrides
+the preference.
 .TP
 .BR -l ", " --list
 List all sessions on the selected tmux server, including native tmux sessions.
