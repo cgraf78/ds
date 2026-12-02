@@ -108,8 +108,8 @@ ds --mux herdr work @myhost -c et    # the same session over Eternal Terminal
 ```
 
 Install the standalone `herdr` TUI on the host that will run the session.
-For a remote session, both ends need a `ds` version that supports `--mux`.
-The connecting machine does not need Herdr. `ds` delegates create-or-attach to
+With ordinary SSH, autossh, or ET, both machines need a `ds` version that
+supports `--mux`, but only the session host needs Herdr. `ds` delegates create-or-attach to
 Herdr itself, so reconnecting preserves the session's existing workspaces,
 tabs, and panes. No tmux profile is applied, even if the name matches one.
 Bare `ds` with Herdr selected names the session `ds`, not Herdr's `default`.
@@ -127,8 +127,8 @@ For a Herdr one-shot operation such as listing or stopping, an autossh host
 uses plain SSH so a dropped connection cannot replay the operation.
 When the host already selects ET, `ds @myhost` uses it without `-c et`.
 ET uses the same shell-startup handoff as tmux, including the same
-requirements for the remote shell described below. Connect methods other
-than SSH, autossh, and ET require an explicit supported transport override.
+requirements for the remote shell described below. The separate
+[`herdr-remote` method](#optional-local-herdr-client) is opt-in.
 
 Herdr's listing shows running servers, including those started outside `ds`.
 Use `herdr session list` to see stopped layouts too. Install `jq` on the
@@ -147,7 +147,7 @@ connection that exits on detach, reconnect with `ds --mux herdr NAME @HOST`.
 `--no-attach` remain tmux-only. Herdr session commands do not silently fall
 back to tmux. `ds init` is shared, and `ds resurrect` stays a tmux hook.
 
-Remote commands (`@host`) need `ds` installed on the remote host:
+Ordinary remote commands (`@host`) need `ds` installed on the remote host:
 
 - With `ssh` (the default) or `autossh`, `ds` runs the remote `ds` through a
   login shell. If that shell cannot find it, the command exits 127 with
@@ -162,6 +162,57 @@ Remote commands (`@host`) need `ds` installed on the remote host:
 `-L` and `-R` cover ad-hoc forwards for one connection. For a declared set of
 forwards that stays up on its own, see
 [fwdports](https://github.com/cgraf78/fwdports).
+
+### Optional local Herdr client
+
+`ds --mux herdr @workstation -c herdr-remote` runs
+`herdr --remote workstation --session ds` on the calling machine. With a
+session argument, it uses that exact name instead. The running shells,
+agents, and files stay on the session host. Herdr's local TUI can handle
+desktop features such as [clipboard image paste](https://herdr.dev/tui/docs/persistence-remote/#remote-attach-over-ssh).
+If your terminal consumes the default `Ctrl+V` shortcut, choose a chord
+it forwards using `keys.remote_image_paste`. [Herdr key settings](https://herdr.dev/tui/docs/config-reference/#keybindings)
+
+Install compatible Herdr versions on both machines. Herdr may offer to
+install or update an incompatible remote build. Decline if another tool
+manages that installation. This mode uses local
+Herdr keybindings and OpenSSH configuration, and it does not need remote
+`ds` or shell auto-attach. It supports ordinary create-or-attach from a
+local terminal only.
+Use ordinary SSH or ET for management, `--target`, or ds's `-L` and `-R`
+options. Pass the SSH alias as `@host`. Select the method with
+`-c herdr-remote` or a `connect*.conf` entry for that alias. If a host
+profile defaults to this mode, use `ds --mux herdr -l @workstation -c ssh`
+to list its Herdr sessions without attaching.
+
+#### Carry the native connection over ET
+
+Herdr still uses OpenSSH. If both ends of your ET connection support
+`et -W` (tested with ET 7.1.1 on both ends), add a separate OpenSSH alias alongside the
+working host entry:
+
+```sshconfig
+Host workstation-herdr-et
+    HostName workstation.example
+    User dev
+    ServerAliveInterval 0
+    ProxyCommand et --no-persist --close-on-hangup -W 127.0.0.1:22 dev@workstation
+```
+
+Put the alias before matching SSH proxy defaults. Carry over any host-specific
+identity, certificate, and `HostKeyAlias` settings from the ordinary SSH alias.
+Use the port the server's SSH daemon listens on if it differs from 22.
+The separate alias lets ET handle link recovery without changing the normal
+SSH keepalive. Run
+`ds --mux herdr @workstation-herdr-et -c herdr-remote` to join the same
+named session without altering the usual `ds @workstation` path.
+
+If either end uses an older ET release such as 7.0, start
+`ds --mux herdr @workstation -c et -L 12222:22` in one terminal and leave
+it running. In the separate SSH alias above, use
+`ProxyCommand nc 127.0.0.1 12222` instead. Then start the same
+`herdr-remote` command in a second terminal. The first attachment owns the
+loopback forward and the second runs the local TUI.
 
 ## Shell Integration
 
@@ -357,7 +408,7 @@ See `examples/connect.conf` for a template.
 
 ## Connect Methods
 
-`ssh` is built-in. Other methods are `connect-<method>.sh` plugins in the
+`ssh` and `herdr-remote` are built-in. Other methods are `connect-<method>.sh` plugins in the
 configuration directory (or bundled in `lib/plugins/`), defining
 `_connect_<method>()`.
 
@@ -367,6 +418,7 @@ configuration directory (or bundled in `lib/plugins/`), defining
 | `ssh` | Standard SSH (built-in) |
 | `autossh` | Auto-reconnecting SSH |
 | `et` | Eternal Terminal (persistent connection) |
+| `herdr-remote` | Local Herdr client over OpenSSH, with Herdr selected |
 
 When `termnav` is on `PATH`, tmux attachment through the built-in `ssh`
 method uses `termnav ssh` to preserve navigation back through the connection.

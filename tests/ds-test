@@ -8208,8 +8208,8 @@ for et_herdr_shell in bash zsh; do
   _assert_exit "Herdr ET ($et_herdr_shell): dispatch with preference succeeds" 0 "$herdr_rc"
   _assert_eq "Herdr ET ($et_herdr_shell): writes the selected mux and exact session on the peer" \
     $'--mux\nherdr\ndev-next' "$(cat "$et_herdr_state/attach-next" 2>/dev/null || true)"
-  _assert_eq "Herdr ET ($et_herdr_shell): opens ET with only the original forwarding argv" \
-    $'ET_ARG=-t\nET_ARG=8001:8000\nET_ARG=-r\nET_ARG=9000:9001\nET_ARG=server1' \
+  _assert_eq "Herdr ET ($et_herdr_shell): preserves both forwards with long ET flags" \
+    $'ET_ARG=--tunnel\nET_ARG=8001:8000\nET_ARG=--reversetunnel\nET_ARG=9000:9001\nET_ARG=server1' \
     "$(grep '^ET_ARG=' "$REMOTE_LOG")"
   _assert_eq "Herdr ET ($et_herdr_shell): does not attach on the initiating machine" \
     '' "$(cat "$herdr_log")"
@@ -8680,8 +8680,8 @@ _assert_contains "et remote killall: seeds killall action" "SSH_STDIN[0]=--killa
 
 result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; FORWARDS=(3011:3012); R_FORWARDS=(4011:4012); HOST=server1 ACTION=session SESSION=dev CONNECT_OVERRIDE=et")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et forward: preserves local forward" "ET_ARGS=-t 3011:3012" "$remote_log"
-_assert_contains "et forward: preserves reverse forward" "-r 4011:4012 server1" "$remote_log"
+_assert_contains "et forward: preserves local forward" "ET_ARGS=--tunnel 3011:3012" "$remote_log"
+_assert_contains "et forward: preserves reverse forward" "--reversetunnel 4011:4012 server1" "$remote_log"
 
 # Test autossh connection method
 result=$(_run_remote "HOST=fileserver ACTION=session SESSION=ds \

@@ -149,6 +149,7 @@ _usage() {
   echo "Herdr --target is attach-only, or a running-session check with --no-attach."
   echo "Set DOTFILES_MUX=herdr for local Herdr sessions and remote attaches."
   echo "Remote management uses tmux unless you explicitly select --mux herdr."
+  echo "Use -c herdr-remote to run the Herdr client locally for a remote attach."
   echo "Bulk kill, sharing, profiles, and resurrect are tmux-only."
   echo ""
   echo "Examples:"
@@ -161,6 +162,7 @@ _usage() {
   echo "  ds dev @nas -c et      remote session via eternal terminal"
   echo "  ds --mux herdr dev @nas -c ssh   native Herdr session 'dev' over SSH"
   echo "  ds --mux herdr dev @nas -c et    native Herdr session 'dev' over ET"
+  echo "  ds --mux herdr @nas -c herdr-remote   local Herdr client for the remote session"
   echo "  ds -l @nas             list sessions on remote host"
 }
 
@@ -1189,15 +1191,19 @@ _attach_herdr() {
     python3 -I "$seed" new "$SESSION" </dev/null >/dev/null 2>&1; then
     python3 -I "$seed" label "$SESSION" "$$" </dev/null >/dev/null 2>&1 &
   fi
-  # The optional provider owns terminal-specific attachment metadata.
-  # Resolve it on the session host, after SSH or ET has delivered the attach.
+  _exec_herdr "${attach_argv[@]}"
+}
+
+# The optional provider marks the terminal running the frontend. For ordinary
+# SSH/ET this runs on the session host. With --remote it runs on the caller.
+_exec_herdr() {
   local launcher
   if [[ -t 0 && -t 1 ]] && command -v termnav >/dev/null 2>&1 &&
     launcher=$(termnav asset-path lib/termnav/shell/herdr-attach.sh 2>/dev/null) &&
     [[ "$launcher" == /* && -f "$launcher" && -x "$launcher" ]]; then
-    exec "$launcher" "${attach_argv[@]}"
+    exec "$launcher" "$@"
   fi
-  exec "${attach_argv[@]}"
+  exec "$@"
 }
 
 _do_herdr() {
@@ -2137,9 +2143,42 @@ _remote_ds_command() {
     "export DOTFILES_MUX=tmux; exec \"\$remote_ds\" ${args_q}"
 }
 
+_remote_herdr() {
+  # Native remote attach can create a session. Do not silently weaken
+  # existing-only operations or translate ds port flags into SSH config.
+  if [[ "$ACTION" != session || "$TARGET_LITERAL" == 1 || "$DS_NO_ATTACH" == 1 ]]; then
+    printf 'ds: herdr-remote only supports ordinary attach; use -c ssh or -c et for management or --target\n' >&2
+    return 1
+  fi
+  if [[ "$MUX" != herdr ]]; then
+    printf 'ds: herdr-remote requires --mux herdr or DOTFILES_MUX=herdr\n' >&2
+    return 1
+  fi
+  if ((${#FORWARDS[@]} || ${#R_FORWARDS[@]})); then
+    printf 'ds: herdr-remote uses OpenSSH config for forwards; use ssh or et for -L/-R\n' >&2
+    return 1
+  fi
+  if ! command -v herdr >/dev/null 2>&1; then
+    printf 'ds: herdr-remote requires herdr on PATH on the local machine\n' >&2
+    return 127
+  fi
+  # Herdr can prepare the remote server before discovering a missing TTY.
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    printf 'ds: herdr-remote requires an interactive local terminal\n' >&2
+    return 1
+  fi
+  # Let Herdr and OpenSSH own the bridge, including any configured proxy.
+  # No remote login shell, ds handoff file, or additional connection here.
+  _exec_herdr herdr --remote "$HOST" --session "${SESSION:-ds}"
+}
+
 _remote() {
   lookup_host "$HOST"
   [[ -n "$CONNECT_OVERRIDE" ]] && CONNECT="$CONNECT_OVERRIDE"
+  if [[ "$CONNECT" == herdr-remote ]]; then
+    _remote_herdr
+    return
+  fi
   if [[ "$MUX" == herdr ]]; then
     case "$CONNECT" in
       ssh | autossh | et | -) ;;

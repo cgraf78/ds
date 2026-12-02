@@ -23,14 +23,13 @@ _connect_et() {
     return 1
   fi
   local -a fwd=()
-  # et's `-t local:remote` matches our DS_FORWARDS spec directly.
-  # et's `-r source:destination` (bind-on-remote : target-on-client)
-  # matches our DS_R_FORWARDS (REMOTE:LOCAL) directly.
+  # In ET 7.1, -t changed from tunneling to requesting a PTY.
+  # The long flags retain the same LOCAL:REMOTE and REMOTE:LOCAL syntax.
   if [[ -n "${DS_FORWARDS:-}" ]]; then
-    fwd+=("-t" "${DS_FORWARDS// /,}")
+    fwd+=("--tunnel" "${DS_FORWARDS// /,}")
   fi
   if [[ -n "${DS_R_FORWARDS:-}" ]]; then
-    fwd+=("-r" "${DS_R_FORWARDS// /,}")
+    fwd+=("--reversetunnel" "${DS_R_FORWARDS// /,}")
   fi
   exec et "${fwd[@]+"${fwd[@]}"}" "$host"
 }

@@ -18,7 +18,7 @@ Single-file CLI (`bin/ds`) plus plugins. Plugin discovery
   Rows in `profile*.conf` (`<name> <window> <command...>`) become
   profiles; a same-name `.sh` wins.
 - **Connect methods** (`connect-<method>.sh`): `_connect_<method>()`.
-  `ssh` is built-in. Bundled: `autossh`, `et`.
+  Built-in: `ssh`, `herdr-remote`. Bundled: `autossh`, `et`.
 - **Share backends** (`share-<backend>.sh`): `_share_start`,
   `_share_stop`, `_share_info`, `_share_running`,
   `_share_current_session`, `_share_load_config`. Bundled: `upterm`.
@@ -29,7 +29,8 @@ The default session is `ds` with the `ds` profile. `connect*.conf` maps
 host globs to methods (first match wins; default `ssh`). For `ssh` and
 `autossh`, `_remote` runs the remote `ds` via a login shell
 (`_remote_ds_command`); `et` seeds an `attach-next` file over ssh that
-the remote `ds init` snippet consumes.
+the remote `ds init` snippet consumes. The opt-in `herdr-remote` method
+runs `herdr --remote` on the caller and leaves transport policy to OpenSSH.
 
 State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
 `0700`); `DS_STATE_DIR` overrides it.
