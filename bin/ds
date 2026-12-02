@@ -147,7 +147,8 @@ _usage() {
   echo "Bare session names may contain only letters, digits, dash and underscore."
   echo "With Herdr, -l lists running names and -k stops one server without deleting its layout."
   echo "Herdr --target is attach-only, or a running-session check with --no-attach."
-  echo "Set DOTFILES_MUX=herdr for local Herdr sessions. Remote Herdr needs an explicit --mux."
+  echo "Set DOTFILES_MUX=herdr for local Herdr sessions and remote attaches."
+  echo "Remote management uses tmux unless you explicitly select --mux herdr."
   echo "Bulk kill, sharing, profiles, and resurrect are tmux-only."
   echo ""
   echo "Examples:"
@@ -1058,13 +1059,18 @@ _prefer_herdr() {
     [[ -z ${TMUX:-} && ${DOTFILES_MUX:-} == herdr ]]
 }
 
-# A local preference must not pick the remote backend or turn tmux-resurrect
-# hooks into Herdr commands, even when invoked from the same shell.
 _resolve_mux() {
   [[ -z "$MUX" ]] || return 0
   MUX=tmux
   case "$ACTION" in init | resurrect-*) return 0 ;; esac
-  if [[ -z "$HOST" ]] && _prefer_herdr; then
+  if [[ -n "$HOST" ]]; then
+    # A remote attach follows the caller's preference, not the mux hosting
+    # their terminal. Keep one-shot remote operations on their legacy path.
+    if [[ "$ACTION" == session && "$DS_NO_ATTACH" != 1 && -z "$DS_SHARE_VIA" &&
+      ${DOTFILES_MUX:-} == herdr ]]; then
+      MUX=herdr
+    fi
+  elif _prefer_herdr; then
     MUX=herdr
   fi
 }
@@ -2154,8 +2160,8 @@ _remote() {
   local plugin_session="$SESSION"
   local remote_session="$SESSION"
 
-  # The ET login hook prepends its tmux default. Explicit remote mux
-  # selection goes in the shared argv for both connects and management.
+  # The ET login hook prepends its tmux default. Carry the resolved Herdr
+  # choice in argv so both transports reach the same backend on the peer.
   [[ "$MUX" != herdr ]] || args+=(--mux herdr)
   case "$ACTION" in
     list)

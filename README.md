@@ -117,15 +117,16 @@ On first launch from your home directory, `ds` also labels Herdr's initial
 workspace `ds` instead of `~` when Python 3 is available. Existing workspaces
 and directory-based labels for projects are unchanged.
 
-Set `DOTFILES_MUX=herdr` in a local shell to make `ds`, `ds -l`, and `ds -k`
-select Herdr there. A multiplexer pane defaults to its own backend. Use
-`--mux tmux` or `--mux herdr` to override. Unqualified remote requests and
-ordinary SSH auto-attach still use tmux. Remote Herdr commands require the
-explicit `--mux herdr` flag and support SSH, autossh, and ET.
+Set `DOTFILES_MUX=herdr` on the machine running `ds`. It selects Herdr for
+local session commands outside tmux and for remote attaches like `ds @nas`
+or `ds work @nas`. The host's configured transport is unchanged. Use
+`--mux tmux` or `--mux herdr` to override. Plain SSH auto-attach and remote
+management without an explicit mux still use tmux. Remote Herdr supports
+SSH, autossh, and ET.
 For a Herdr one-shot operation such as listing or stopping, an autossh host
 uses plain SSH so a dropped connection cannot replay the operation.
-When the host already selects ET, `ds --mux herdr work @myhost` works without
-`-c et`. ET uses the same shell-startup handoff as tmux, including the same
+When the host already selects ET, `ds @myhost` uses it without `-c et`.
+ET uses the same shell-startup handoff as tmux, including the same
 requirements for the remote shell described below. Connect methods other
 than SSH, autossh, and ET require an explicit supported transport override.
 
