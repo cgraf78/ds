@@ -170,8 +170,13 @@ forwards that stays up on its own, see
 session argument, it uses that exact name instead. The running shells,
 agents, and files stay on the session host. Herdr's local TUI can handle
 desktop features such as [clipboard image paste](https://herdr.dev/tui/docs/persistence-remote/#remote-attach-over-ssh).
-If your terminal consumes the default `Ctrl+V` shortcut, choose a chord
-it forwards using `keys.remote_image_paste`. [Herdr key settings](https://herdr.dev/tui/docs/config-reference/#keybindings)
+With an up-to-date Termnav paste action, WezTerm on macOS can keep `Ctrl+V`
+for both ordinary paste and native Herdr screenshots. Otherwise, if your
+terminal consumes that shortcut, choose a chord it forwards using
+`keys.remote_image_paste`. [Herdr key settings](https://herdr.dev/tui/docs/config-reference/#keybindings)
+To smoke-test the native path, copy a fresh screenshot, type `file -- `
+in a remote shell, and paste. Run the command on the remote machine to
+confirm the inserted path names a PNG.
 
 Install compatible Herdr versions on both machines. Herdr may offer to
 install or update an incompatible remote build. Decline if another tool
