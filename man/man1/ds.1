@@ -72,6 +72,9 @@ Without a session name, the session is named
 .BR ds .
 Install Herdr on the session host. Remote Herdr sessions support SSH, autossh, and ET
 and need a ds version that supports this option on both ends.
+The optional
+.B herdr-remote
+connection method instead runs the Herdr client locally and does not need remote ds.
 ET uses the same remote shell startup handoff as tmux.
 For one-shot Herdr operations, an autossh host uses plain SSH so the remote
 command is not replayed after a connection failure.
@@ -111,6 +114,14 @@ sharing option.
 .TP
 .BI -c ", --connect " method
 Override the connection method selected for a remote host.
+With Herdr selected,
+.B herdr-remote
+runs Herdr's native remote client on the calling machine. It needs a local
+terminal and compatible Herdr versions on both ends. It uses the OpenSSH
+alias and local Herdr settings, preserving the remote session name.
+It supports create-or-attach only. Use ordinary SSH or ET for
+.BR --target ,
+management and ds port forwards.
 .TP
 .BI -L ", --forward " local:remote
 Add an SSH local port forward for a remote session.

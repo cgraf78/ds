@@ -8208,8 +8208,8 @@ for et_herdr_shell in bash zsh; do
   _assert_exit "Herdr ET ($et_herdr_shell): dispatch with preference succeeds" 0 "$herdr_rc"
   _assert_eq "Herdr ET ($et_herdr_shell): writes the selected mux and exact session on the peer" \
     $'--mux\nherdr\ndev-next' "$(cat "$et_herdr_state/attach-next" 2>/dev/null || true)"
-  _assert_eq "Herdr ET ($et_herdr_shell): opens ET with only the original forwarding argv" \
-    $'ET_ARG=-t\nET_ARG=8001:8000\nET_ARG=-r\nET_ARG=9000:9001\nET_ARG=server1' \
+  _assert_eq "Herdr ET ($et_herdr_shell): preserves both forwards with long ET flags" \
+    $'ET_ARG=--tunnel\nET_ARG=8001:8000\nET_ARG=--reversetunnel\nET_ARG=9000:9001\nET_ARG=server1' \
     "$(grep '^ET_ARG=' "$REMOTE_LOG")"
   _assert_eq "Herdr ET ($et_herdr_shell): does not attach on the initiating machine" \
     '' "$(cat "$herdr_log")"
@@ -8680,8 +8680,8 @@ _assert_contains "et remote killall: seeds killall action" "SSH_STDIN[0]=--killa
 
 result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; FORWARDS=(3011:3012); R_FORWARDS=(4011:4012); HOST=server1 ACTION=session SESSION=dev CONNECT_OVERRIDE=et")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et forward: preserves local forward" "ET_ARGS=-t 3011:3012" "$remote_log"
-_assert_contains "et forward: preserves reverse forward" "-r 4011:4012 server1" "$remote_log"
+_assert_contains "et forward: preserves local forward" "ET_ARGS=--tunnel 3011:3012" "$remote_log"
+_assert_contains "et forward: preserves reverse forward" "--reversetunnel 4011:4012 server1" "$remote_log"
 
 # Test autossh connection method
 result=$(_run_remote "HOST=fileserver ACTION=session SESSION=ds \
@@ -9342,6 +9342,8 @@ fi
 
 _ci_workflow_path="$SCRIPT_DIR/../.github/workflows/test.yml"
 _ci_workflow=$(cat "$_ci_workflow_path")
+_shell_workflow_path="$SCRIPT_DIR/../.github/workflows/_shell-required.yml"
+_shell_workflow=$(cat "$_shell_workflow_path")
 _retry_workflow=$(cat "$SCRIPT_DIR/../.github/workflows/retry-infrastructure.yml")
 _automerge_workflow=$(cat "$SCRIPT_DIR/../.github/workflows/dependabot-automerge.yml")
 _actions_sync_job=$(awk '
@@ -9354,9 +9356,15 @@ _assert_contains "CI: uses the standard Tests display name" \
   'name: Tests' "$_ci_workflow"
 _assert_contains "CI: pushes only the maintained main branch" \
   'branches: [main]' "$_ci_workflow"
+_assert_contains "CI: shell wrapper keeps the protected name" \
+  $'  shell:\n' "$_ci_workflow"
+_assert_contains "CI: shell calls the repo's required workflow" \
+  'uses: ./.github/workflows/_shell-required.yml' "$_ci_workflow"
+_assert_contains "CI: Required waits for both the matrix and the screenshot test" \
+  'needs: [matrix, screenshot-paste]' "$_shell_workflow"
 _assert_contains "CI: pins shared ShellCheck inventory revision" \
   "cgraf78/actions/.github/workflows/shell-ci.yml@$_actions_sha" \
-  "$_ci_workflow"
+  "$_shell_workflow"
 _assert_contains "CI: has the required actions synchronization job" \
   'actions-sync:' "$_actions_sync_job"
 _assert_contains "CI: gives the synchronization job its stable check name" \
@@ -9388,13 +9396,13 @@ _assert_contains "CI: Dependabot auto-merge enrolls only Dependabot PRs" \
   "if: github.event.pull_request.user.login == 'dependabot[bot]'" \
   "$_automerge_workflow"
 _assert_contains "CI: delegates the typed shell inventory" \
-  'shellcheck-inventory-path: .github/shellcheck-files.txt' "$_ci_workflow"
+  'shellcheck-inventory-path: .github/shellcheck-files.txt' "$_shell_workflow"
 _assert_contains "CI: runtime skips only delegated ShellCheck" \
-  'DS_SKIP_SHELLCHECK=1 bash tests/ds-ci' "$_ci_workflow"
+  'DS_SKIP_SHELLCHECK=1 bash tests/ds-ci' "$_shell_workflow"
 # shellcheck disable=SC2016 # Match the literal workflow command.
 _assert_contains "CI: live tmux cannot silently skip or use the runner's tmux" \
-  'test "$(command -v tmux)" = "$CI_TMUX_PINNED_BIN"' "$_ci_workflow"
-_ci_runtime_profiles=$(sed -n 's/^      profiles: //p' "$_ci_workflow_path")
+  'test "$(command -v tmux)" = "$CI_TMUX_PINNED_BIN"' "$_shell_workflow"
+_ci_runtime_profiles=$(sed -n 's/^      profiles: //p' "$_shell_workflow_path")
 _assert_not_contains "CI: runtime profile does not install ShellCheck" \
   'shellcheck' "$_ci_runtime_profiles"
 _assert_contains "CI: runtime installs the shared pinned tmux for live tests" \
@@ -9405,15 +9413,15 @@ _assert_contains "CI: runtime installs python3 for pty tests" \
 _assert_contains "CI: runtime installs zsh for init snippet tests" \
   ',zsh,' ",$_ci_runtime_profiles,"
 _assert_contains "CI: Termux installs Git and curl for installer coverage" \
-  'termux-profiles: base' "$_ci_workflow"
+  'termux-profiles: base' "$_shell_workflow"
 _assert_not_contains "CI: Termux does not run ShellCheck" \
-  'shellcheck -x' "$_ci_workflow"
+  'shellcheck -x' "$_shell_workflow"
 _assert_contains "CI: Termux retains the ds help smoke" \
-  'timeout 30 bash bin/ds --help' "$_ci_workflow"
+  'timeout 30 bash bin/ds --help' "$_shell_workflow"
 _assert_contains "CI: Termux fails on the first broken installer check" \
-  $'termux-command: |-\n        set -euo pipefail' "$_ci_workflow"
+  $'termux-command: |-\n        set -euo pipefail' "$_shell_workflow"
 _assert_contains "CI: Termux exercises both installer modes" \
-  'bash tests/install-test' "$_ci_workflow"
+  'bash tests/install-test' "$_shell_workflow"
 _assert_contains "local runner: exercises both installer modes" \
   'bash tests/install-test' "$_ds_ci"
 _assert_contains "local runner: delegated mode has an exact lint guard" \

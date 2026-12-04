@@ -18,7 +18,7 @@ Single-file CLI (`bin/ds`) plus plugins. Plugin discovery
   Rows in `profile*.conf` (`<name> <window> <command...>`) become
   profiles; a same-name `.sh` wins.
 - **Connect methods** (`connect-<method>.sh`): `_connect_<method>()`.
-  `ssh` is built-in. Bundled: `autossh`, `et`.
+  Built-in: `ssh`, `herdr-remote`. Bundled: `autossh`, `et`.
 - **Share backends** (`share-<backend>.sh`): `_share_start`,
   `_share_stop`, `_share_info`, `_share_running`,
   `_share_current_session`, `_share_load_config`. Bundled: `upterm`.
@@ -29,7 +29,8 @@ The default session is `ds` with the `ds` profile. `connect*.conf` maps
 host globs to methods (first match wins; default `ssh`). For `ssh` and
 `autossh`, `_remote` runs the remote `ds` via a login shell
 (`_remote_ds_command`); `et` seeds an `attach-next` file over ssh that
-the remote `ds init` snippet consumes.
+the remote `ds init` snippet consumes. The opt-in `herdr-remote` method
+runs `herdr --remote` on the caller and leaves transport policy to OpenSSH.
 
 State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
 `0700`); `DS_STATE_DIR` overrides it.
@@ -58,6 +59,11 @@ State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
   the executable required by the Linux and macOS runs.
   Follow the [managed tmux update procedure](https://github.com/cgraf78/actions/blob/main/docs/workflow-api.md#updating-the-managed-tmux-build).
 - Termux: `bash tests/install-test` plus `timeout 30 bash bin/ds --help`.
+- The protected `shell / Required` check in `_shell-required.yml` requires
+  both the shared shell matrix and `tests/herdr-paste-e2e.py`. The Ubuntu
+  E2E uses Xvfb, a real clipboard and WezTerm, the Termnav paste action,
+  and the managed Herdr build over private OpenSSH and ET processes. It
+  covers both ET stdio and loopback forwarding after a forced disconnect.
 - `tests/ds-test` sources the checked-in `examples/`, so keep them valid.
 
 ## Test isolation
@@ -87,9 +93,9 @@ State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
   `.github/cgraf78-actions.lock`.
 - `.github/cgraf78-actions.lock` and every `uses: cgraf78/actions/...@sha`
   move together, only via `consumer-ci/sync.sh`.
-- `tests/ds-test` pins workflow text (`test.yml`, the `actions-sync`
-  job, `retry-infrastructure.yml`, `dependabot-automerge.yml`) and the
-  lock SHA; edit it together with them.
+- `tests/ds-test` pins workflow text (`test.yml`, `_shell-required.yml`,
+  the `actions-sync` job, `retry-infrastructure.yml`,
+  `dependabot-automerge.yml`) and the lock SHA; edit it together with them.
 - `retry-infrastructure.yml` keys on the workflow name `Tests`; don't rename it.
 
 ## Release
