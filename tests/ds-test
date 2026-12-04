@@ -9392,9 +9392,11 @@ _assert_contains "CI: infrastructure retry watches Tests" \
 _assert_contains "CI: Dependabot auto-merge uses the locked actions revision" \
   "cgraf78/actions/.github/workflows/dependabot-automerge.yml@$_actions_sha" \
   "$_automerge_workflow"
-_assert_contains "CI: Dependabot auto-merge enrolls only Dependabot PRs" \
-  "if: github.event.pull_request.user.login == 'dependabot[bot]'" \
+_assert_contains "CI: Dependabot auto-merge runs after Tests completes" \
+  $'  workflow_run:\n    workflows: [Tests]\n    types: [completed]' \
   "$_automerge_workflow"
+_assert_not_contains "CI: Dependabot auto-merge does not use the blocked public event" \
+  'pull_request_target:' "$_automerge_workflow"
 _assert_contains "CI: delegates the typed shell inventory" \
   'shellcheck-inventory-path: .github/shellcheck-files.txt' "$_shell_workflow"
 _assert_contains "CI: runtime skips only delegated ShellCheck" \
