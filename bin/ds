@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # ds — connect to (or create) a dev session, locally or on a remote host.
 #
-# Usage: ds [session] [@host]          create or attach to a session
-#        ds -l [@host]                 list sessions for the selected multiplexer
-#        ds -k [session] [@host]       stop a session (defaults to current)
-#        ds --killall [@host]          kill all ds sessions
-#        ds --share [session]          share a session (defaults to current)
-#        ds --unshare [session]        stop sharing (defaults to current)
+# Usage: ds [HOST[:SESSION] | :SESSION]  create or attach to a session
+#        ds -l [HOST]                    list sessions for the selected multiplexer
+#        ds -k [HOST:SESSION | :SESSION] stop a session (defaults to local current)
+#        ds --killall [HOST]             kill all ds sessions
+#        ds --share [:SESSION]           share a session (defaults to current)
+#        ds --unshare [:SESSION]         stop sharing (defaults to current)
 #        ds resurrect save FILE        save ds metadata into a resurrect snapshot
 #        ds resurrect begin            mark a resurrect restore in progress
 #        ds resurrect restore [FILE]   restore ds metadata from a snapshot
@@ -82,7 +82,7 @@ MUX=""
 TARGET_LITERAL=0
 CONNECT_OVERRIDE=""
 HOST=""
-HOST_SEEN=""
+ADDRESS_SEEN=0
 CONNECT="ssh"
 INIT_SHELL=""
 RESURRECT_FILE=""
@@ -105,6 +105,7 @@ _DS_PROFILE_CONFIG_GLOB='profile*.conf'
 _DS_PROFILE_SCRIPT_GLOB='profile-*.sh'
 _DS_SHARE_BACKEND_GLOB='share-*.sh'
 _DS_BARE_SESSION_RE='^[A-Za-z0-9_-]+$'
+_DS_ADDRESS_HOST_RE='^([A-Za-z0-9_.%+-]+@)?[A-Za-z0-9_.%][A-Za-z0-9_.%-]*$'
 _DS_HOST_LABEL_FORMAT='#{?@hostname_alias,#{@hostname_alias},#{host_short}}'
 _DS_HOST_LABEL_SEPARATOR=':'
 _DS_PANE_BORDER_HOOK='after-new-window[99]'
@@ -121,12 +122,12 @@ _DS_TMUX_SESSION_FORMAT+=$'#{session_windows} windows (#{?session_attached,attac
 _DS_HANDOFF_TTL_MINUTES=5
 
 _usage() {
-  echo "Usage: ds [session] [@host]          create or attach to a session"
-  echo "       ds -l [@host]                 list sessions for the selected multiplexer"
-  echo "       ds -k [session] [@host]       stop a session (defaults to current)"
-  echo "       ds --killall [@host]          kill all ds sessions"
-  echo "       ds --share [session]          share a session (defaults to current)"
-  echo "       ds --unshare [session]        stop sharing (defaults to current)"
+  echo "Usage: ds [HOST[:SESSION] | :SESSION]  create or attach to a session"
+  echo "       ds -l [HOST]                    list sessions for the selected multiplexer"
+  echo "       ds -k [HOST:SESSION | :SESSION] stop a session (defaults to local current)"
+  echo "       ds --killall [HOST]             kill all ds sessions"
+  echo "       ds --share [:SESSION]           share a session (defaults to current)"
+  echo "       ds --unshare [:SESSION]         stop sharing (defaults to current)"
   echo "       ds resurrect save FILE        save ds metadata into a resurrect snapshot"
   echo "       ds resurrect begin            mark a resurrect restore in progress"
   echo "       ds resurrect restore [FILE]   restore ds metadata from a snapshot"
@@ -138,15 +139,16 @@ _usage() {
   echo "  -L, --forward LOCAL:REMOTE   forward local port to remote (repeatable, ssh -L shorthand)"
   echo "  -R, --reverse REMOTE:LOCAL   forward remote port to local (repeatable, ssh -R shorthand)"
   echo "  --share-via BACKEND    share backend to use (e.g. upterm)"
-  echo "  --target NAME         attach to or kill an existing session by literal name"
+  echo "  --target NAME         attach to or kill an existing session by literal name (optional HOST)"
   echo "  --no-attach            prepare session without attaching"
   echo ""
   echo "Sessions can be a profile name (dev), profile-instance (dev-work),"
   echo "or any arbitrary name (myproject). Arbitrary names use the default"
   echo "ds profile (plain tmux). Default session is 'ds'."
-  echo "Bare session names may contain only letters, digits, dash and underscore."
+  echo "Session names in addresses use letters, digits, dash and underscore, and cannot start with a dash."
+  echo "For IPv6, quote the address and put the host in brackets, e.g. 'user@[2001:db8::1]:dev'."
   echo "With Herdr, -l lists running names and -k stops one server without deleting its layout."
-  echo "Herdr --target is attach-only, or a running-session check with --no-attach."
+  echo "Herdr --target requires a running session. Use --no-attach to check without opening a client."
   echo "Set DOTFILES_MUX=herdr for local Herdr sessions and remote attaches."
   echo "Remote management uses tmux unless you explicitly select --mux herdr."
   echo "Use -c herdr-remote to run the Herdr client locally for a remote attach."
@@ -154,16 +156,16 @@ _usage() {
   echo ""
   echo "Examples:"
   echo "  ds                     start or attach to default 'ds' session"
-  echo "  ds dev                 start or attach to 'dev' profile session"
-  echo "  ds dev-work            second 'dev' instance named 'dev-work'"
-  echo "  ds myproject           plain tmux session named 'myproject'"
-  echo "  ds @nas                default session on remote host 'nas'"
-  echo "  ds dev @nas            'dev' session on remote host"
-  echo "  ds dev @nas -c et      remote session via eternal terminal"
-  echo "  ds --mux herdr dev @nas -c ssh   native Herdr session 'dev' over SSH"
-  echo "  ds --mux herdr dev @nas -c et    native Herdr session 'dev' over ET"
-  echo "  ds --mux herdr @nas -c herdr-remote   local Herdr client for the remote session"
-  echo "  ds -l @nas             list sessions on remote host"
+  echo "  ds :dev                start or attach to local 'dev' profile session"
+  echo "  ds :dev-work           second 'dev' instance named 'dev-work'"
+  echo "  ds :myproject          plain tmux session named 'myproject'"
+  echo "  ds nas                 default session on remote host 'nas'"
+  echo "  ds nas:dev             'dev' session on remote host"
+  echo "  ds nas:dev -c et       remote session via Eternal Terminal"
+  echo "  ds --mux herdr nas:dev -c ssh   native Herdr session 'dev' over SSH"
+  echo "  ds --mux herdr nas:dev -c et    native Herdr session 'dev' over ET"
+  echo "  ds --mux herdr nas -c herdr-remote   local Herdr client for the remote session"
+  echo "  ds -l nas              list sessions on remote host"
 }
 
 # --- Shell selection ---
@@ -1032,7 +1034,7 @@ _current_session() {
 
 # Resolve SESSION for actions that operate on existing sessions (kill, share,
 # unshare).  Defaults to current tmux session if no session specified.
-# Errors if remote (@host) without an explicit session name.
+# A remote operation cannot infer a current session and must name its target.
 _resolve_session_target() {
   if [[ -n "$SESSION" || "$TARGET_LITERAL" == 1 ]]; then
     return
@@ -1047,7 +1049,64 @@ _resolve_session_target() {
 # Keep the bare/profile grammar stable across tmux releases. Literal targets
 # bypass it because they must already exist and never run a profile.
 _validate_session_name() {
-  [[ "$1" =~ $_DS_BARE_SESSION_RE ]]
+  [[ "$1" != -* && "$1" =~ $_DS_BARE_SESSION_RE ]]
+}
+
+# Actions are alternatives, not overrides. In particular, a misplaced stop
+# flag must not turn a hook or an inventory command into a destructive action.
+_select_action() {
+  if [[ "$ACTION" != session && "$ACTION" != "$1" ]]; then
+    printf "ds: cannot combine '%s' and '%s' actions\n" "$ACTION" "$1" >&2
+    return 1
+  fi
+  ACTION="$1"
+}
+
+# When the command has already established its operation or target, a hook
+# word in an address position is just a hostname (e.g. `ds -l init`).
+_hook_position() {
+  [[ "$ACTION" == session && "$ADDRESS_SEEN" == 0 && "$TARGET_LITERAL" == 0 ]]
+}
+
+# Parse one CLI address. Only --target may supply an opaque session name, and
+# only a host-only address can accompany that literal operand.
+_parse_address() {
+  local address="$1" host name=""
+  local ipv6_re='^([A-Za-z0-9_.%+-]+@)?\[([0-9A-Fa-f.]*:[0-9A-Fa-f:.]*(%[A-Za-z0-9_.-]+)?)\](:([^:]*))?$'
+  if ((ADDRESS_SEEN)); then
+    echo "ds: only one address allowed (use HOST:SESSION or :SESSION)" >&2
+    return 1
+  fi
+  if [[ "$address" =~ $ipv6_re ]]; then
+    # Transport commands take an unbracketed IPv6 literal. The brackets only
+    # separate the host from the optional session in ds syntax.
+    host="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    name="${BASH_REMATCH[5]}"
+  else
+    host="${address%%:*}"
+    [[ "$address" != *:* ]] || name="${address#*:}"
+    if [[ -n "$host" && ! "$host" =~ $_DS_ADDRESS_HOST_RE ]]; then
+      echo "ds: invalid host '$host' (use HOST or HOST:SESSION, without a leading @)" >&2
+      return 1
+    fi
+  fi
+  if [[ -z "$host" && -z "$name" ]]; then
+    echo "ds: expected HOST, HOST:SESSION, or :SESSION" >&2
+    return 1
+  fi
+  if [[ -n "$name" ]]; then
+    if ! _validate_session_name "$name"; then
+      echo "ds: invalid session name '$name' (use letters, digits, dash and underscore; no leading dash)" >&2
+      return 1
+    fi
+    if [[ "$TARGET_LITERAL" == 1 ]]; then
+      echo "ds: only one session name allowed" >&2
+      return 1
+    fi
+    SESSION="$name"
+  fi
+  HOST="$host"
+  ADDRESS_SEEN=1
 }
 
 _inside_herdr() {
@@ -1165,9 +1224,13 @@ _attach_herdr() {
     # A pane can be shared by multiple clients. Stock Herdr cannot identify
     # and retarget the client that invoked this command.
     local -a retry=(ds --mux herdr)
-    [[ "$TARGET_LITERAL" != 1 ]] || retry+=(--target)
+    if [[ "$TARGET_LITERAL" == 1 ]]; then
+      retry+=(--target "$SESSION")
+    else
+      retry+=(":$SESSION")
+    fi
     printf 'ds: Herdr cannot switch an attached client from %s. Detach, then run:' "$current" >&2
-    printf ' %q' "${retry[@]}" "$SESSION" >&2
+    printf ' %q' "${retry[@]}" >&2
     printf '\n' >&2
     return 1
   fi
@@ -1603,9 +1666,11 @@ _do_session() {
   [[ "$DS_NO_ATTACH" == 1 ]] || _attach "$target_identity"
 }
 
-# Emit the shared inventory and literal-target context for Bash and Zsh.
+# Emit the shared completion policy. Each shell only adapts its editor's words
+# and quoting to the full arguments used here.
 _emit_session_completion() {
   printf '_ds_bare_session_re=%s\n' "$(_shell_literal "$_DS_BARE_SESSION_RE")"
+  printf '_ds_address_host_re=%s\n' "$(_shell_literal "$_DS_ADDRESS_HOST_RE")"
   declare -f _prefer_herdr _herdr_query_active _herdr_active_names
   cat <<'INIT_EOF'
 
@@ -1620,12 +1685,11 @@ _ds_completion_sessions() {
             name="${row%$'\t'*}"
             managed="${row##*$'\t'}"
         fi
-        # Leading dashes and the hook commands are syntax in the bare parser.
         if [[ "$mode" == literal ]]; then
             [[ -n "$name" ]] || continue
         else
             [[ "$name" =~ $_ds_bare_session_re ]] || continue
-            case "$name" in -*) continue ;; init|resurrect) continue ;; esac
+            [[ "$name" != -* ]] || continue
         fi
         if [[ "$mode" == managed && -z "$managed" ]]; then
             command tmux show-environment -t "=$name" DS_MANAGED 2>/dev/null |
@@ -1639,44 +1703,195 @@ _ds_completion_sessions() {
     fi)
 }
 
-# Set the caller's target_mode, mux, and remote from the words before the cursor.
-# Consumed values are inert even when they look like options or hosts.
+_ds_completion_config_files() (
+    local pattern="$1" f
+    # Zsh needs to expand globs stored in variables. Keep these options out
+    # of the interactive shell.
+    if [[ -n "${ZSH_VERSION:-}" ]]; then
+        setopt globsubst nullglob
+    fi
+    for f in "$conf_dir"/$pattern; do
+        [[ ! -f "$f" ]] || printf '%s\n' "$f"
+    done
+)
+
+_ds_completion_hosts() {
+    local f name rest suffix="${1:-}"
+    while IFS= read -r f; do
+        while read -r name rest || [[ -n "$name" ]]; do
+            [[ "$name" =~ $_ds_address_host_re ]] || continue
+            # A hook word is an invalid bare attach address. A trailing
+            # colon makes the host explicit without requiring a session.
+            if [[ "$action" == session && -z "$session_kind" &&
+                  ( "$name" == init || "$name" == resurrect ) ]]; then
+                printf '%s:\n' "$name"
+                continue
+            fi
+            printf '%s%s\n' "$name" "$suffix"
+        done <"$f"
+    done < <(_ds_completion_config_files "$connect_config_glob")
+}
+
+_ds_completion_profiles() {
+    local f name rest
+    while IFS= read -r f; do
+        name="${f##*/profile-}"
+        name="${name%.sh}"
+        [[ "$name" =~ $_ds_bare_session_re && "$name" != -* ]] && printf '%s\n' "$name"
+    done < <(_ds_completion_config_files "$profile_script_glob")
+    while IFS= read -r f; do
+        while read -r name rest || [[ -n "$name" ]]; do
+            [[ "$name" =~ $_ds_bare_session_re && "$name" != -* ]] && printf '%s\n' "$name"
+        done <"$f"
+    done < <(_ds_completion_config_files "$profile_config_glob")
+}
+
+# Set the caller's completion context from the complete words before the
+# cursor. Consumed option values are inert even when they look like targets.
 _ds_completion_target_mode() {
-    local arg value_for=
+    local arg value_for= share_via=0
     target_mode=option
+    action=session
     remote=0
+    needs_remote=0
+    session_kind=
     mux=
     for arg; do
         if [[ -n "$value_for" ]]; then
-            [[ "$value_for" != --target ]] || target_mode=none
+            [[ "$value_for" != --target ]] || session_kind=literal
             [[ "$value_for" != --mux ]] || mux="$arg"
             value_for=
             continue
         fi
         case "$arg" in
-            --share-via) target_mode=none; value_for="$arg" ;;
-            --mux|--target|-c|--connect|-L|--forward|-R|--reverse) value_for="$arg" ;;
-            init|resurrect|-l|--list|--share|--unshare|--killall) target_mode=none ;;
-            @?*) remote=1 ;;
-            @|-*) ;;
-            *) target_mode=none ;;
+            --share-via) share_via=1; value_for="$arg" ;;
+            -c|--connect|-L|--forward|-R|--reverse) needs_remote=1; value_for="$arg" ;;
+            --mux|--target) value_for="$arg" ;;
+            -k|--kill) action=kill ;;
+            -l|--list|--killall) action=inventory ;;
+            --share|--unshare) action=share ;;
+            init|resurrect)
+                if [[ "$action" == session && "$remote" == 0 && -z "$session_kind" ]]; then
+                    action="$arg"
+                else
+                    remote=1
+                fi ;;
+            -*) ;;
+            :*) session_kind=named ;;
+            # A bracketed IPv6 address has internal colons, which aren't
+            # session separators. An empty suffix also leaves --target valid.
+            *']'|*']':|*:) remote=1 ;;
+            *:?*) remote=1; session_kind=named ;;
+            *) remote=1 ;;
         esac
     done
     if [[ -z "$mux" && "$remote" != 1 ]] && _prefer_herdr; then mux=herdr; fi
-    if [[ "$value_for" == --target ]]; then
-        if [[ "$target_mode" == option ]]; then target_mode=literal
-        else target_mode=blocked
+    can_target=0
+    if [[ -z "$session_kind" && "$share_via" == 0 && ( "$action" == session || "$action" == kill ) ]]; then
+        can_target=1
+    fi
+    case "$value_for" in
+        '') ;;
+        --mux) target_mode=mux ;;
+        --target) [[ "$can_target" == 1 ]] && target_mode=literal || target_mode=blocked ;;
+        *) target_mode=blocked ;;
+    esac
+}
+
+_ds_completion_options() {
+    printf '%s\n' --mux --help
+    if [[ "$action" != share && ( "$remote" == 1 || "$session_kind" != named ) ]]; then
+        printf '%s\n' --connect --forward --reverse
+    fi
+    if [[ "$action" == session ]]; then
+        if [[ -z "$session_kind" ]]; then
+            printf '%s\n' --list
+            [[ "$mux" == herdr ]] || printf '%s\n' --killall
         fi
-    elif [[ "$value_for" == --mux ]]; then
-        target_mode=mux
+        printf '%s\n' --kill
+        if [[ "$mux" != herdr || "$session_kind" == literal ]]; then
+            printf '%s\n' --no-attach
+        fi
+        if [[ "$mux" != herdr && "$session_kind" != literal ]]; then
+            printf '%s\n' --share-via
+            if [[ "$remote" == 0 && "$needs_remote" == 0 ]]; then
+                printf '%s\n' --share --unshare
+            fi
+        fi
+    fi
+    [[ "$can_target" != 1 ]] || printf '%s\n' --target
+}
+
+_ds_completion_locals() {
+    case "$action" in
+        session)
+            [[ "$mux" == herdr ]] || _ds_completion_profiles
+            _ds_completion_sessions bare "$mux" ;;
+        kill) _ds_completion_sessions bare "$mux" ;;
+        share) [[ "$mux" == herdr ]] || _ds_completion_sessions managed ;;
+    esac
+}
+
+# A later address or --mux can send a completed name to another inventory.
+# When editing in place, only allow inventory lookups before known inert
+# trailing flags. In particular, a local name is unsafe for a remote kill.
+_ds_completion_tail_safe() {
+    local arg
+    for arg; do
+        case "$arg" in
+            -k|--kill|--no-attach) ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+_ds_completion_candidates() {
+    local prefix="$1" name inventory="$safe_tail"
+    # The command can expand a dynamic --mux value later. Do not guess
+    # tmux now and complete a name that could be sent to Herdr instead.
+    case "$mux" in ''|tmux|herdr) ;; *) inventory=0 ;; esac
+    case "$target_mode" in
+        mux) printf '%s\n' tmux herdr; return ;;
+        literal)
+            if [[ "$remote" != 1 && "$needs_remote" != 1 && "$inventory" == 1 ]]; then
+                _ds_completion_sessions literal "$mux"
+            fi
+            return ;;
+        blocked) return ;;
+    esac
+    if [[ -z "$prefix" || "$prefix" == -* ]]; then
+        _ds_completion_options
+    fi
+    if [[ "$prefix" != -* && "$action" == session && "$mux" != herdr &&
+          "$remote" == 0 && "$needs_remote" == 0 && -z "$session_kind" ]]; then
+        printf '%s\n' init resurrect
+    fi
+    # Once a host or session is supplied, don't substitute another target.
+    [[ "$prefix" != -* && "$remote" != 1 && "$session_kind" != named ]] || return 0
+    if [[ "$inventory" == 1 && "$needs_remote" != 1 && -z "$session_kind" &&
+          ( -z "$prefix" || "$prefix" == :* ) ]]; then
+        while IFS= read -r name; do
+            printf ':%s\n' "$name"
+        done < <(_ds_completion_locals)
+    fi
+    # Remote session suffixes never consult local inventory.
+    if [[ "$prefix" != *:* && "$prefix" != @* ]]; then
+        case "$action" in
+            session|inventory) _ds_completion_hosts ;;
+            kill)
+                # Stop needs a named session. A literal --target is the only
+                # case where picking the host alone completes the address.
+                if [[ "$session_kind" == literal ]]; then
+                    _ds_completion_hosts
+                else
+                    _ds_completion_hosts :
+                fi ;;
+        esac
     fi
 }
 
-_ds_completion_herdr_options() {
-    case "$1" in
-        -k|--kill) printf '%s\n' --target ;;
-        *) printf '%s\n' --list --kill --target --mux --connect --forward --reverse --help ;;
-    esac
+_ds_completion_partial_host() {
+    [[ "$target_mode" == option && "$action" == kill && "$session_kind" != literal && "$1" == ?*: ]]
 }
 INIT_EOF
 }
@@ -1738,7 +1953,7 @@ unset _ds_f _ds_arg _ds_args
 if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && $- == *i* && -n "$SSH_CONNECTION" && -z "$NO_TMUX" && -n "${SSH_TTY:-}" ]] && command -v tmux &>/dev/null; then
 INIT_EOF
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
-      echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \"\$DS_SSH_AUTO_ATTACH\""
+      echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \":\$DS_SSH_AUTO_ATTACH\""
       cat <<'INIT_EOF'
     fi
 fi
@@ -1794,8 +2009,8 @@ _ds_completion_bash_unquote() {
     done
 }
 
-_ds_completion_bash_literal() {
-    local raw="$1" replacement="$2" selected_mux="$3" literal quote keep close name suffix escaped tail
+_ds_completion_bash_candidates() {
+    local raw="$1" replacement="$2" literal quote keep close name suffix escaped tail
     # Readline only replaces the current fragment. Keep a qualifier like
     # 'foo:' in place and return only the suffix that completes it.
     [[ "$raw" == *"$replacement" ]] || return
@@ -1812,6 +2027,12 @@ _ds_completion_bash_literal() {
     compopt -o noquote 2>/dev/null || :
     while IFS= read -r name; do
         [[ "$name" == "$literal"* ]] || continue
+        if _ds_completion_partial_host "$name"; then
+            # Readline closes an open quote even with nospace. Leave the
+            # word alone so the user's session and closing quote stay valid.
+            [[ -z "$close" ]] || continue
+            compopt -o nospace 2>/dev/null || :
+        fi
         suffix="${name:${#keep}}"
         case "$close" in
             "'")
@@ -1825,12 +2046,12 @@ _ds_completion_bash_literal() {
             *) printf -v escaped '%q' "$suffix" ;;
         esac
         COMPREPLY+=("$escaped")
-    done < <(_ds_completion_sessions literal "$selected_mux")
+    done < <(_ds_completion_candidates "$literal")
 }
 
 _ds() {
-    local cur prev raw target_mode mux remote
-    local -a completed
+    local cur prev raw target_mode mux action remote needs_remote session_kind can_target tail safe_tail=1
+    local -a completed later=()
     cur="${2-${COMP_WORDS[COMP_CWORD]:-}}"
     prev="${COMP_WORDS[COMP_CWORD-1]:-}"
     COMPREPLY=()
@@ -1840,20 +2061,17 @@ INIT_EOF
       cat <<'INIT_EOF'
     if [[ -n "${COMP_LINE:-}" ]]; then
         _ds_completion_bash_words
+        tail="${COMP_LINE:COMP_POINT}"
+        if [[ "$tail" == *$'\n'* ]]; then
+            safe_tail=0
+        else
+            IFS=$' \t' read -r -a later <<<"$tail"
+            _ds_completion_tail_safe "${later[@]}" || safe_tail=0
+        fi
     else
         completed=("${COMP_WORDS[@]:0:COMP_CWORD}")
         raw="$cur"
     fi
-    _ds_completion_target_mode "${completed[@]:1}"
-    case "$target_mode" in
-        mux)
-            COMPREPLY=($(compgen -W "tmux herdr" -- "$cur"))
-            return ;;
-        literal)
-            [[ "$remote" == 1 ]] || _ds_completion_bash_literal "$raw" "$cur" "$mux"
-            return ;;
-        blocked) return ;;
-    esac
     # resurrect is a standalone hook command: `ds resurrect save FILE`,
     # `ds resurrect begin`, or `ds resurrect restore [FILE]`. Only its
     # snapshot slot takes a path; a session named save or restore elsewhere
@@ -1869,74 +2087,14 @@ INIT_EOF
         return
     fi
 
-    if [[ "$mux" == herdr && "$cur" != @* && "$prev" != init ]]; then
-        [[ "$target_mode" == option ]] || return
-        case "$prev" in -c|--connect|-L|--forward|-R|--reverse) return ;; esac
-        local name
-        COMPREPLY=($(compgen -W "$(_ds_completion_herdr_options "$prev")" -- "$cur"))
-        [[ "$remote" != 1 ]] || return
-        while IFS= read -r name; do
-            [[ "$name" == "$cur"* ]] && COMPREPLY+=("$name")
-        done < <(_ds_completion_sessions bare herdr)
-        return
-    fi
-
-    case "$prev" in
-        init)
+    _ds_completion_target_mode "${completed[@]:1}"
+    if [[ "$action" == init ]]; then
+        if [[ "$prev" == init ]]; then
             COMPREPLY=($(compgen -W "bash zsh" -- "$cur"))
-            return ;;
-        -k|--kill|--share|--unshare)
-            local mode=bare name
-            [[ "$prev" == -k || "$prev" == --kill ]] || mode=managed
-            [[ "$target_mode" == option && --target == "$cur"* ]] && COMPREPLY+=(--target)
-            [[ "$remote" != 1 ]] || return
-            while IFS= read -r name; do
-                [[ "$name" == "$cur"* ]] && COMPREPLY+=("$name")
-            done < <(_ds_completion_sessions "$mode")
-            return ;;
-        -c|--connect|--share-via|-L|--forward|-R|--reverse)
-            return ;;
-    esac
-
-    if [[ "$cur" == @* ]]; then
-        local name _conn f candidate
-        for f in "$conf_dir"/$connect_config_glob; do
-            [[ -f "$f" ]] || continue
-            while read -r name _conn || [[ -n "$name" ]]; do
-                [[ -z "$name" || "$name" == '#'* ]] && continue
-                [[ "$name" == *'*'* || "$name" == *'?'* ]] && continue
-                [[ "@$name" == "$cur"* ]] || continue
-                printf -v candidate '%q' "@$name"
-                COMPREPLY+=("$candidate")
-            done < "$f"
-        done
+        fi
         return
     fi
-
-    local -a choices=(--list --kill --killall --share --unshare --no-attach
-        --connect --forward --reverse --share-via init resurrect --help --mux)
-    [[ "$target_mode" == option ]] && choices+=(--target)
-    local f pname candidate
-    for f in "$conf_dir"/$profile_script_glob; do
-        [[ -f "$f" ]] || continue
-        pname="${f##*/profile-}"; pname="${pname%.sh}"
-        [[ "$pname" =~ $_ds_bare_session_re ]] && choices+=("$pname")
-    done
-    for f in "$conf_dir"/$profile_config_glob; do
-        [[ -f "$f" ]] || continue
-        while read -r pname _rest || [[ -n "$pname" ]]; do
-            [[ -z "$pname" || "$pname" == \#* ]] && continue
-            [[ "$pname" =~ $_ds_bare_session_re ]] && choices+=("$pname")
-        done < "$f"
-    done
-
-    for candidate in "${choices[@]}"; do
-        [[ "$candidate" == "$cur"* ]] && COMPREPLY+=("$candidate")
-    done
-    [[ "$remote" != 1 ]] || return
-    while IFS= read -r candidate; do
-        [[ "$candidate" == "$cur"* ]] && COMPREPLY+=("$candidate")
-    done < <(_ds_completion_sessions bare)
+    _ds_completion_bash_candidates "$raw" "$cur"
 }
 complete -F _ds ds
 INIT_EOF
@@ -1991,7 +2149,7 @@ unset _ds_f _ds_arg _ds_args _ds_ready
 if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && -o interactive && -n "$SSH_CONNECTION" && -z "$NO_TMUX" && -n "${SSH_TTY:-}" ]] && command -v tmux >/dev/null 2>&1; then
 INIT_EOF
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
-      echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \"\$DS_SSH_AUTO_ATTACH\""
+      echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \":\$DS_SSH_AUTO_ATTACH\""
       cat <<'INIT_EOF'
     fi
 fi
@@ -2004,42 +2162,13 @@ INIT_EOF
 _ds() {
     local prev="${words[CURRENT-1]:-}"
     local cur="${words[CURRENT]:-}"
-    local -a sessions hosts profiles options shells
-    local f name _conn pname target_mode mux mode remote
+    local -a candidates partial complete shells
+    local target_mode mux action remote needs_remote session_kind can_target name safe_tail=1
 
 INIT_EOF
       _emit_completion_file_contract "    "
       cat <<'INIT_EOF'
     shells=(bash zsh)
-    options=(
-        --list
-        --kill
-        --killall
-        --share
-        --unshare
-        --no-attach
-        --connect
-        --forward
-        --reverse
-        --share-via
-        init
-        resurrect
-        --help
-        --mux
-    )
-
-    _ds_completion_target_mode "${(@Q)words[2,CURRENT-1]}"
-    case "$target_mode" in
-        mux)
-            compadd -- tmux herdr
-            return ;;
-        literal)
-            [[ "$remote" != 1 ]] || return
-            sessions=(${(f)"$(_ds_completion_sessions literal "$mux")"})
-            (( ${#sessions[@]} > 0 )) && compadd -- "${sessions[@]}"
-            return ;;
-        blocked) return ;;
-    esac
     # resurrect is a standalone hook command: `ds resurrect save FILE`,
     # `ds resurrect begin`, or `ds resurrect restore [FILE]`. Only its
     # snapshot slot takes a path; a session named save or restore elsewhere
@@ -2053,74 +2182,23 @@ INIT_EOF
         return
     fi
 
-    if [[ "$mux" == herdr && "$cur" != @* && "$prev" != init ]]; then
-        [[ "$target_mode" == option ]] || return
-        case "$prev" in -c|--connect|-L|--forward|-R|--reverse) return ;; esac
-        options=(${(f)"$(_ds_completion_herdr_options "$prev")"})
-        if [[ "$remote" != 1 ]]; then
-            sessions=(${(f)"$(_ds_completion_sessions bare herdr)"})
+    _ds_completion_target_mode "${(@Q)words[2,CURRENT-1]}"
+    _ds_completion_tail_safe "${(@Q)words[CURRENT+1,-1]}" || safe_tail=0
+    if [[ "$action" == init ]]; then
+        [[ "$prev" != init ]] || compadd -- "${shells[@]}"
+        return
+    fi
+
+    candidates=(${(f)"$(_ds_completion_candidates "${(Q)cur}")"})
+    for name in "${candidates[@]}"; do
+        if _ds_completion_partial_host "$name"; then
+            partial+=("$name")
+        else
+            complete+=("$name")
         fi
-        compadd -- "${options[@]}" "${sessions[@]}"
-        return
-    fi
-
-    case "$prev" in
-        init)
-            compadd -- "${shells[@]}"
-            return
-            ;;
-        -k|--kill|--share|--unshare)
-            mode=bare
-            [[ "$prev" == -k || "$prev" == --kill ]] || mode=managed
-            if [[ "$remote" != 1 ]]; then
-                sessions=(${(f)"$(_ds_completion_sessions "$mode")"})
-            fi
-            [[ "$target_mode" == option ]] && sessions+=(--target)
-            (( ${#sessions[@]} > 0 )) && compadd -- "${sessions[@]}"
-            return
-            ;;
-        -c|--connect|--share-via|-L|--forward|-R|--reverse)
-            return
-            ;;
-    esac
-
-    if [[ "${words[2]:-}" == init ]]; then
-        compadd -- "${shells[@]}"
-        return
-    fi
-
-    if [[ "$cur" == @* ]]; then
-        for f in "$conf_dir"/${~connect_config_glob}(N); do
-            [[ -f "$f" ]] || continue
-            while read -r name _conn || [[ -n "$name" ]]; do
-                [[ -z "$name" || "$name" == '#'* ]] && continue
-                [[ "$name" == *'*'* || "$name" == *'?'* ]] && continue
-                hosts+=("@$name")
-            done < "$f"
-        done
-        (( ${#hosts[@]} > 0 )) && compadd -- "${hosts[@]}"
-        return
-    fi
-
-    for f in "$conf_dir"/${~profile_script_glob}(N); do
-        [[ -f "$f" ]] || continue
-        pname="${f##*/profile-}"
-        profiles+=("${pname%.sh}")
     done
-    for f in "$conf_dir"/${~profile_config_glob}(N); do
-        [[ -f "$f" ]] || continue
-        while read -r pname _rest || [[ -n "$pname" ]]; do
-            [[ -z "$pname" || "$pname" == \#* ]] && continue
-            profiles+=("$pname")
-        done < "$f"
-    done
-
-    if [[ "$remote" != 1 ]]; then
-        sessions=(${(f)"$(_ds_completion_sessions bare)"})
-    fi
-    [[ "$target_mode" == option ]] && options+=(--target)
-
-    compadd -- "${options[@]}" "${profiles[@]}" "${sessions[@]}"
+    (( ${#partial[@]} == 0 )) || compadd -S '' -- "${partial[@]}"
+    (( ${#complete[@]} == 0 )) || compadd -- "${complete[@]}"
 }
 (( $+functions[compdef] )) && compdef _ds ds
 INIT_EOF
@@ -2208,20 +2286,25 @@ _remote() {
       ;;
     kill)
       args+=("-k")
-      [[ "$TARGET_LITERAL" == 1 ]] && args+=("--target")
-      args+=("$SESSION")
+      if [[ "$TARGET_LITERAL" == 1 ]]; then
+        args+=(--target "$SESSION")
+      else
+        args+=(":$SESSION")
+      fi
       ;;
     killall)
       args+=("--killall")
       ;;
     session)
       if [[ "$TARGET_LITERAL" == 1 ]]; then
-        args+=("--target")
+        args+=(--target "$SESSION")
       else
         remote_session="${SESSION:-ds}"
+        # The connection already establishes the host. Do not send a bare
+        # name, which the remote parser would interpret as another host.
+        args+=(":$remote_session")
       fi
       plugin_session="$remote_session"
-      args+=("$remote_session")
       [[ -n "${DS_SHARE_VIA:-}" ]] && args+=("--share-via" "$DS_SHARE_VIA")
       [[ "$DS_NO_ATTACH" == "1" ]] && args+=("--no-attach")
       ;;
@@ -2299,6 +2382,21 @@ if [[ -n "${DS_SOURCED:-}" ]]; then
   return 0 2>/dev/null || exit 0
 fi
 
+# An Upterm expiry watcher (including one already running at upgrade time)
+# sends an exact tmux session name, not a user-facing address. Route only its
+# token-bound argv directly to Upterm, which checks the live share's token
+# under its operation lock. An opaque name must never be parsed as a flag.
+if [[ $# == 4 && "$1" == --unshare && "$3" == --share-via && "$4" == upterm &&
+  -n "$2" && "$2" != *$'\n'* &&
+  "${DS_UPTERM_EXPECTED_TOKEN:-}" =~ ^[[:xdigit:]]{32}$ &&
+  "${DS_UPTERM_EXPECTED_TOKEN:-}" == "${DS_UPTERM_TTL_EXPIRY_TOKEN:-}" ]]; then
+  ACTION=unshare
+  SESSION="$2"
+  MUX=tmux
+  DS_SHARE_VIA=upterm
+  set --
+fi
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mux)
@@ -2356,11 +2454,11 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --share)
-      ACTION="share"
+      _select_action share || exit 1
       shift
       ;;
     --unshare)
-      ACTION="unshare"
+      _select_action unshare || exit 1
       shift
       ;;
     --no-attach)
@@ -2368,26 +2466,36 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -l | --list)
-      ACTION="list"
+      _select_action list || exit 1
       shift
       ;;
     -k | --kill)
-      ACTION="kill"
+      _select_action kill || exit 1
       shift
       ;;
     --killall)
-      ACTION="killall"
+      _select_action killall || exit 1
       shift
       ;;
     init)
+      if ! _hook_position; then
+        _parse_address "$1" || exit 1
+        shift
+        continue
+      fi
       ACTION="init"
-      if [[ $# -gt 1 && "$2" != -* && "$2" != @* ]]; then
+      if [[ $# -gt 1 && "$2" != -* ]]; then
         INIT_SHELL="$2"
         shift
       fi
       shift
       ;;
     resurrect)
+      if ! _hook_position; then
+        _parse_address "$1" || exit 1
+        shift
+        continue
+      fi
       [[ $# -ge 2 ]] || {
         echo "ds: resurrect requires save, begin, or restore" >&2
         exit 1
@@ -2436,28 +2544,8 @@ while [[ $# -gt 0 ]]; do
       _usage >&2
       exit 1
       ;;
-    @*)
-      # A bare `@` sets an empty HOST (pre-existing local leniency), so
-      # emptiness cannot double as the seen-flag — `ds @ @beta` must
-      # still be a duplicate.
-      if [[ -n "$HOST_SEEN" ]]; then
-        echo "ds: only one @host allowed" >&2
-        exit 1
-      fi
-      HOST_SEEN=1
-      HOST="${1#@}"
-      shift
-      ;;
     *)
-      if [[ -n "$SESSION" || "$TARGET_LITERAL" == 1 ]]; then
-        echo "ds: only one session name allowed" >&2
-        exit 1
-      fi
-      if ! _validate_session_name "$1"; then
-        echo "ds: invalid session name '$1' (allowed: letters, digits, dash, underscore)" >&2
-        exit 1
-      fi
-      SESSION="$1"
+      _parse_address "$1" || exit 1
       shift
       ;;
   esac
@@ -2479,9 +2567,9 @@ if [[ "$ACTION" == "list" && -n "$SESSION" ]]; then
   exit 1
 fi
 
-# Validate: init doesn't use @host
-if [[ "$ACTION" == "init" && -n "$HOST" ]]; then
-  echo "ds: init does not support remote hosts" >&2
+# Hooks take a shell or snapshot path, not a session address.
+if [[ ("$ACTION" == init || "$ACTION" == resurrect-*) && "$ADDRESS_SEEN" == 1 ]]; then
+  echo "ds: ${ACTION%%-*} does not take a session address" >&2
   exit 1
 fi
 
@@ -2490,7 +2578,7 @@ fi
 if [[ -n "$HOST" ]]; then
   case "$ACTION" in
     share)
-      echo "ds: --share is local only; run it on the host, or use 'ds SESSION @host --share-via BACKEND'" >&2
+      echo "ds: --share is local only; run it on the host, or use 'ds HOST:SESSION --share-via BACKEND'" >&2
       exit 1
       ;;
     unshare)
@@ -2500,19 +2588,18 @@ if [[ -n "$HOST" ]]; then
   esac
 fi
 
-# Validate: -c without @host is meaningless
+# Validate transport settings only when an address selects a host.
 if [[ -n "$CONNECT_OVERRIDE" && -z "$HOST" ]]; then
-  echo "ds: -c requires a remote host (@host)" >&2
+  echo "ds: -c requires a remote host" >&2
   exit 1
 fi
 
-# Validate: -L/-R without @host is meaningless
 if [[ ${#FORWARDS[@]} -gt 0 && -z "$HOST" ]]; then
-  echo "ds: -L requires a remote host (@host)" >&2
+  echo "ds: -L requires a remote host" >&2
   exit 1
 fi
 if [[ ${#R_FORWARDS[@]} -gt 0 && -z "$HOST" ]]; then
-  echo "ds: -R requires a remote host (@host)" >&2
+  echo "ds: -R requires a remote host" >&2
   exit 1
 fi
 

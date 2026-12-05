@@ -6605,7 +6605,7 @@ for _warm_windows in '%1' $'%1\n%2\n%3\n%4\n%5'; do
   _reset_tmux_log
   export MOCK_TMUX_WINDOWS="$_warm_windows"
   HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
-    "$SCRIPT_DIR/../bin/ds" --no-attach ds
+    "$SCRIPT_DIR/../bin/ds" --no-attach :ds
   _warm_log=$(_tmux_log)
   _assert_eq "warm public no-attach uses one tmux query (${_warm_windows//$'\n'/,})" \
     "$_session_query" "$_warm_log"
@@ -6614,7 +6614,7 @@ done
 _reset_tmux_log
 export MOCK_TMUX_WINDOWS="%1"
 TMUX="" HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
-  "$SCRIPT_DIR/../bin/ds" ds
+  "$SCRIPT_DIR/../bin/ds" :ds
 _assert_eq "warm public attach uses one query plus guarded attach" \
   "$_session_query"$'\n'"$_guarded_attach" "$(_tmux_log)"
 
@@ -6637,7 +6637,7 @@ for _legacy_case in missing old session-id; do
   esac
   export MOCK_TMUX_WINDOWS="%1"
   HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
-    "$SCRIPT_DIR/../bin/ds" --no-attach ds
+    "$SCRIPT_DIR/../bin/ds" --no-attach :ds
   _legacy_log=$(_tmux_log)
   _assert_contains "legacy labels ($_legacy_case): reconciles pane hook" \
     "tmux set-hook -t \$8 $_DS_PANE_BORDER_HOOK" "$_legacy_log"
@@ -6654,7 +6654,7 @@ export MOCK_TMUX_WINDOWS=$'%1\n%2\n%3\n%4\n%5'
 export MOCK_TMUX_LOCAL_STATUS_LEFT="[ custom ] "
 export MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT=" custom-pane "
 HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
-  "$SCRIPT_DIR/../bin/ds" --no-attach ds
+  "$SCRIPT_DIR/../bin/ds" --no-attach :ds
 _local_override_log=$(_tmux_log)
 _assert_not_contains "legacy labels: preserves local status-left" \
   "tmux set-option -t \$8 status-left" "$_local_override_log"
@@ -6675,7 +6675,7 @@ _reset_tmux_log
 export MOCK_TMUX_WINDOWS="%1"
 export MOCK_TMUX_FAIL_SET_HOOK=1
 TMUX="" HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
-  "$SCRIPT_DIR/../bin/ds" ds
+  "$SCRIPT_DIR/../bin/ds" :ds
 _failed_label_log=$(_tmux_log)
 _assert_contains "failed labels: still attaches" "attach-session -t '\$8'" "$_failed_label_log"
 _assert_not_contains "failed labels: does not publish marker" \
@@ -6684,7 +6684,7 @@ _assert_not_contains "failed labels: does not publish marker" \
 _reset_tmux_log
 unset MOCK_TMUX_FAIL_SET_HOOK
 TMUX="" HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
-  "$SCRIPT_DIR/../bin/ds" ds
+  "$SCRIPT_DIR/../bin/ds" :ds
 _retry_label_log=$(_tmux_log)
 _assert_contains "failed labels: next call retries reconciliation" \
   "tmux set-hook -t \$8 $_DS_PANE_BORDER_HOOK" "$_retry_label_log"
@@ -6701,12 +6701,12 @@ export MOCK_TMUX_SESSION_ID="\$8"
 export MOCK_SESSIONS="ds"
 unset MOCK_TMUX_SESSION_ROWS
 HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
-  "$SCRIPT_DIR/../bin/ds" --no-attach ds
+  "$SCRIPT_DIR/../bin/ds" --no-attach :ds
 _assert_eq "status marker: successful reconciliation persists by session ID" \
   "$_DS_STATUS_LABELS_VERSION:\$8" "$(<"$_marker_state")"
 _reset_tmux_log
 HOME="$TEST_HOME" DS_STATE_DIR="$DS_STATE_DIR" DS_SOURCED="" \
-  "$SCRIPT_DIR/../bin/ds" --no-attach ds
+  "$SCRIPT_DIR/../bin/ds" --no-attach :ds
 _assert_eq "status marker: persisted state enables the next warm path" \
   "$_session_query" "$(_tmux_log)"
 unset MOCK_DS_STATUS_LABELS_STATE_FILE MOCK_TMUX_SESSION_ID MOCK_SESSIONS MOCK_DS_MANAGED
@@ -6886,8 +6886,8 @@ echo ""
 echo "=== Usage ==="
 
 result=$(_usage)
-_assert_contains "usage shows session syntax" "[session]" "$result"
-_assert_contains "usage shows @host syntax" "[@host]" "$result"
+_assert_contains "usage shows local session syntax" ":SESSION" "$result"
+_assert_contains "usage shows address syntax" "HOST[:SESSION]" "$result"
 _assert_contains "usage shows -l" "-l" "$result"
 _assert_contains "usage shows -k" "-k" "$result"
 _assert_contains "usage shows --share" "--share" "$result"
@@ -6922,11 +6922,11 @@ export MOCK_DS_MANAGED=""
 
 # --help flag → usage
 result=$("$SCRIPT_DIR/../bin/ds" -h 2>&1)
-_assert_contains "ds -h: shows usage" "[session]" "$result"
+_assert_contains "ds -h: shows usage" "HOST[:SESSION]" "$result"
 
 # Invalid flag → error + usage
 result=$("$SCRIPT_DIR/../bin/ds" --invalid 2>&1 || true)
-_assert_contains "ds --invalid: shows usage" "[session]" "$result"
+_assert_contains "ds --invalid: shows usage" "HOST[:SESSION]" "$result"
 
 _cli_resurrect_file=$(_tmpdir)/resurrect.txt
 printf 'pane\tds\t1\n' >"$_cli_resurrect_file"
@@ -6969,12 +6969,12 @@ _assert_contains "ds -l empty: shows message" "no active tmux sessions" "$result
 
 # Arbitrary name → creates session with ds profile (no error)
 _reset_tmux_log
-result=$("$SCRIPT_DIR/../bin/ds" foobar 2>&1 || true)
-_assert_not_contains "ds foobar: no profile error" "unknown profile" "$result"
+result=$("$SCRIPT_DIR/../bin/ds" :foobar 2>&1 || true)
+_assert_not_contains "ds :foobar: no profile error" "unknown profile" "$result"
 
 # -k with nonexistent session
-result=$("$SCRIPT_DIR/../bin/ds" -k nosuch 2>&1 || true)
-_assert_contains "ds -k nosuch: error" "no session" "$result"
+result=$("$SCRIPT_DIR/../bin/ds" -k :nosuch 2>&1 || true)
+_assert_contains "ds -k :nosuch: error" "no session" "$result"
 
 # -k without session name requires a target (not inside tmux)
 result=$("$SCRIPT_DIR/../bin/ds" -k 2>&1 || true)
@@ -6993,43 +6993,43 @@ result=$("$SCRIPT_DIR/../bin/ds" --share-via 2>&1 || true)
 _assert_contains "ds --share-via (no arg): requires argument" "requires an argument" "$result"
 
 # --killall with session name → error
-result=$("$SCRIPT_DIR/../bin/ds" --killall dev 2>&1 || true)
-_assert_contains "ds --killall dev: rejects session name" "does not take a session name" "$result"
+result=$("$SCRIPT_DIR/../bin/ds" --killall :dev 2>&1 || true)
+_assert_contains "ds --killall :dev: rejects session name" "does not take a session name" "$result"
 
-# -c without @host → error
-result=$("$SCRIPT_DIR/../bin/ds" -c autossh dev 2>&1 || true)
-_assert_contains "ds -c without @host: requires remote host" "requires a remote host" "$result"
+# -c without a host → error
+result=$("$SCRIPT_DIR/../bin/ds" -c autossh :dev 2>&1 || true)
+_assert_contains "ds -c without a host: requires remote host" "requires a remote host" "$result"
 
 # -L without argument → error
 result=$("$SCRIPT_DIR/../bin/ds" -L 2>&1 || true)
 _assert_contains "ds -L (no arg): requires argument" "requires an argument" "$result"
 
 # -L with invalid format → error
-result=$("$SCRIPT_DIR/../bin/ds" -L 3011 @server1 2>&1 || true)
+result=$("$SCRIPT_DIR/../bin/ds" -L 3011 server1 2>&1 || true)
 _assert_contains "ds -L 3011: rejects bad format" "invalid forward spec" "$result"
 
-result=$("$SCRIPT_DIR/../bin/ds" --forward foo:bar @server1 2>&1 || true)
+result=$("$SCRIPT_DIR/../bin/ds" --forward foo:bar server1 2>&1 || true)
 _assert_contains "ds --forward non-numeric: rejects" "invalid forward spec" "$result"
 
-# -L without @host → error
+# -L without a host → error
 result=$("$SCRIPT_DIR/../bin/ds" -L 3011:3011 2>&1 || true)
-_assert_contains "ds -L without @host: requires remote host" "requires a remote host" "$result"
+_assert_contains "ds -L without a host: requires remote host" "requires a remote host" "$result"
 
 # -R without argument → error
 result=$("$SCRIPT_DIR/../bin/ds" -R 2>&1 || true)
 _assert_contains "ds -R (no arg): requires argument" "requires an argument" "$result"
 
 # -R with invalid format → error
-result=$("$SCRIPT_DIR/../bin/ds" -R 2222 @server1 2>&1 || true)
+result=$("$SCRIPT_DIR/../bin/ds" -R 2222 server1 2>&1 || true)
 _assert_contains "ds -R 2222: rejects bad format" "invalid forward spec" "$result"
 
-# -R without @host → error
+# -R without a host → error
 result=$("$SCRIPT_DIR/../bin/ds" -R 2222:3333 2>&1 || true)
-_assert_contains "ds -R without @host: requires remote host" "requires a remote host" "$result"
+_assert_contains "ds -R without a host: requires remote host" "requires a remote host" "$result"
 
 # -l with session name → error
-result=$("$SCRIPT_DIR/../bin/ds" -l dev 2>&1 || true)
-_assert_contains "ds -l dev: rejects session name" "does not take a session name" "$result"
+result=$("$SCRIPT_DIR/../bin/ds" -l :dev 2>&1 || true)
+_assert_contains "ds -l :dev: rejects session name" "does not take a session name" "$result"
 
 # init without shell arg → clear error
 result=$("$SCRIPT_DIR/../bin/ds" init 2>&1 || true)
@@ -7108,11 +7108,11 @@ _assert_contains "ds init bash: emits resolved config directory contract" \
 _assert_contains "ds init bash: emits resolved state handoff contract" \
   "_ds_f=$(_shell_literal "$DS_STATE_DIR/attach-next")" "$result"
 _assert_contains "ds init bash: host completion uses shared connect glob" \
-  "for f in \"\$conf_dir\"/\$connect_config_glob; do" "$result"
+  "_ds_completion_config_files \"\$connect_config_glob\"" "$result"
 _assert_contains "ds init bash: script profile completion uses shared profile glob" \
-  "for f in \"\$conf_dir\"/\$profile_script_glob; do" "$result"
+  "_ds_completion_config_files \"\$profile_script_glob\"" "$result"
 _assert_contains "ds init bash: data profile completion uses shared profile config glob" \
-  "for f in \"\$conf_dir\"/\$profile_config_glob; do" "$result"
+  "_ds_completion_config_files \"\$profile_config_glob\"" "$result"
 bash_init_file=$(_tmpdir)/ds-init.bash
 printf '%s\n' "$result" >"$bash_init_file"
 set +e
@@ -7224,18 +7224,18 @@ _assert_attach_probe_pty() {
   rm -f "$handoff"
   _attach_probe_pty "ds init $label: idle pty login" "" "$@"
   _assert_eq "ds init $label: SSH auto-attach stays tmux with a Herdr preference" \
-    "ATTACH --mux tmux ds" "$(cat "$attach_probe_log")"
+    "ATTACH --mux tmux :ds" "$(cat "$attach_probe_log")"
   rm -f "$marker"
   _attach_probe_pty "ds init $label: queued pty login" ": >'$marker'; exit"$'\n' "$@"
   _assert_eq "ds init $label: queued pty line skips auto-attach" "" "$(cat "$attach_probe_log")"
   _assert_file_exists "ds init $label: queued pty line runs in the shell" "$marker"
   _attach_probe_pty "ds init $label: partial pty login" "echo partial" "$@"
-  _assert_eq "ds init $label: partial pty line still attaches" "ATTACH --mux tmux ds" \
+  _assert_eq "ds init $label: partial pty line still attaches" "ATTACH --mux tmux :ds" \
     "$(cat "$attach_probe_log")"
-  # An ET command session that logs in while `ds @host` via ET has its
+  # An ET command session that logs in while `ds HOST` via ET has its
   # attach-next pending must run its command and leave the handoff alone.
   mkdir -p "$attach_probe_dir/gen"
-  printf '%s\n' dev >"$handoff"
+  printf '%s\n' :dev >"$handoff"
   rm -f "$marker"
   _attach_probe_pty "ds init $label: queued pty login with a pending handoff" \
     ": >'$marker'; exit"$'\n' "$@"
@@ -7243,10 +7243,10 @@ _assert_attach_probe_pty() {
     "$(cat "$attach_probe_log")"
   _assert_file_exists "ds init $label: queued pty line runs despite a pending handoff" "$marker"
   _assert_file_exists "ds init $label: queued pty line leaves the handoff pending" "$handoff"
-  printf '%s\n' dev >"$handoff"
+  printf '%s\n' :dev >"$handoff"
   _attach_probe_pty "ds init $label: idle pty login with a pending handoff" "" "$@"
   _assert_eq "ds init $label: ET handoff stays tmux with a Herdr preference" \
-    "ATTACH --mux tmux dev" "$(cat "$attach_probe_log")"
+    "ATTACH --mux tmux :dev" "$(cat "$attach_probe_log")"
   _assert_file_missing "ds init $label: idle pty consumes the handoff" "$handoff"
 }
 
@@ -7260,7 +7260,7 @@ _assert_contains "ds init bash: queued stdin is preserved for the shell" \
 _assert_eq "ds init bash: queued stdin skips auto-attach" "" "$(cat "$attach_probe_log")"
 # shellcheck disable=SC2016 # $1 expands inside the test shell program.
 _attach_probe_run "" "$BASH" --noprofile --norc -i -c 'source "$1"' bash "$bash_init_file"
-_assert_eq "ds init bash: idle stdin still attaches" "ATTACH --mux tmux ds" "$(cat "$attach_probe_log")"
+_assert_eq "ds init bash: idle stdin still attaches" "ATTACH --mux tmux :ds" "$(cat "$attach_probe_log")"
 _assert_attach_probe_quiet "ds init bash: idle login prints no snippet errors"
 # shellcheck disable=SC2016 # $1 expands inside the test shell program.
 _attach_probe_run "" /usr/bin/env TMUX=/tmp/ds-test-tmux,1,0 "$BASH" --noprofile --norc -i \
@@ -7295,7 +7295,7 @@ if [[ -n "$REAL_PYTHON3" ]]; then
   if [[ -x /bin/bash ]] && /bin/bash -c '((BASH_VERSINFO[0] < 4))'; then
     _attach_probe_pty "ds init bash 3: queued pty login" ": queued; exit"$'\n' \
       /bin/bash --noprofile --rcfile "$bash_init_file" -i
-    _assert_eq "ds init bash 3: queued pty line still attaches" "ATTACH --mux tmux ds" \
+    _assert_eq "ds init bash 3: queued pty line still attaches" "ATTACH --mux tmux :ds" \
       "$(cat "$attach_probe_log")"
   else
     echo "  SKIP: /bin/bash is not bash 3 (macOS-only legacy probe case)"
@@ -7462,14 +7462,14 @@ bash_completion_output=$(
   HOME="$bash_completion_home" XDG_CONFIG_HOME="$bash_completion_xdg" \
     PATH="$MOCK_BIN:$PATH" bash -c '
       source "$1"
-      COMP_WORDS=(ds @)
+      COMP_WORDS=(ds workh)
       COMP_CWORD=1
       _ds
       printf "%s\n" "${COMPREPLY[@]}"
     ' bash "$bash_init_file"
 )
 _assert_contains "ds init bash: dynamic host completion honors XDG_CONFIG_HOME" \
-  "@workhost" "$bash_completion_output"
+  "workhost" "$bash_completion_output"
 # A snapshot name with a space proves file completion keeps one candidate
 # per path instead of word-splitting it.
 completion_snapshot_dir=$(_tmpdir)
@@ -7496,8 +7496,8 @@ bash_completion_output=$(
       printf "begin:%s\n" "${#COMPREPLY[@]}"
       _complete ds resurrect save "$2/snap shot.txt" ""
       printf "after-save:%s\n" "${#COMPREPLY[@]}"
-      _complete ds -k save ""
-      printf "session-save:%s\n" "${COMPREPLY[@]}"
+      _complete ds -k :save ""
+      printf "after-address:%s\n" "${COMPREPLY[@]}"
     ' bash "$bash_init_file" "$completion_snapshot_dir"
 )
 _assert_contains "ds init bash: completes the resurrect command" \
@@ -7512,8 +7512,8 @@ _assert_contains "ds init bash: resurrect begin completes nothing" \
   $'\nbegin:0\n' "$bash_completion_output"
 _assert_contains "ds init bash: resurrect save offers nothing after its path" \
   $'\nafter-save:0\n' "$bash_completion_output"
-_assert_contains "ds init bash: a session named save completes normally" \
-  "session-save:--list" "$bash_completion_output"
+_assert_contains "ds init bash: options can follow the local session named save" \
+  "after-address:--mux" "$bash_completion_output"
 
 # init zsh emits zsh completion wiring
 result=$("$SCRIPT_DIR/../bin/ds" init zsh 2>&1)
@@ -7536,11 +7536,11 @@ _assert_contains "ds init zsh: emits resolved config directory contract" \
 _assert_contains "ds init zsh: emits resolved state handoff contract" \
   "_ds_f=$(_shell_literal "$DS_STATE_DIR/attach-next")" "$result"
 _assert_contains "ds init zsh: host completion uses shared connect glob" \
-  "for f in \"\$conf_dir\"/\${~connect_config_glob}(N); do" "$result"
+  "_ds_completion_config_files \"\$connect_config_glob\"" "$result"
 _assert_contains "ds init zsh: script profile completion uses shared profile glob" \
-  "for f in \"\$conf_dir\"/\${~profile_script_glob}(N); do" "$result"
+  "_ds_completion_config_files \"\$profile_script_glob\"" "$result"
 _assert_contains "ds init zsh: data profile completion uses shared profile config glob" \
-  "for f in \"\$conf_dir\"/\${~profile_config_glob}(N); do" "$result"
+  "_ds_completion_config_files \"\$profile_config_glob\"" "$result"
 if [[ -n "$REAL_ZSH" ]]; then
   zsh_init_file=$(_tmpdir)/ds-init.zsh
   printf '%s\n' "$result" >"$zsh_init_file"
@@ -7569,7 +7569,7 @@ if [[ -n "$REAL_ZSH" ]]; then
   _assert_eq "ds init zsh: queued stdin skips auto-attach" "" "$(cat "$attach_probe_log")"
   # shellcheck disable=SC2016 # $1 expands inside the zsh program.
   _attach_probe_run "" "$REAL_ZSH" -fic 'source "$1"' zsh "$zsh_init_file"
-  _assert_eq "ds init zsh: idle stdin still attaches" "ATTACH --mux tmux ds" "$(cat "$attach_probe_log")"
+  _assert_eq "ds init zsh: idle stdin still attaches" "ATTACH --mux tmux :ds" "$(cat "$attach_probe_log")"
   _assert_attach_probe_quiet "ds init zsh: idle login prints no snippet errors"
   # shellcheck disable=SC2016 # $1 expands inside the zsh program.
   _attach_probe_run "" /usr/bin/env TMUX=/tmp/ds-test-tmux,1,0 "$REAL_ZSH" -fic \
@@ -7586,7 +7586,7 @@ if [[ -n "$REAL_ZSH" ]]; then
   # shellcheck disable=SC2016 # $1 expands inside the zsh program.
   _attach_probe_run 'echo PROBE-KEPT' "$REAL_ZSH" -fic 'zmodload() { return 1; }; source "$1"' \
     zsh "$zsh_init_file"
-  _assert_eq "ds init zsh: missing zselect falls back to attaching" "ATTACH --mux tmux ds" \
+  _assert_eq "ds init zsh: missing zselect falls back to attaching" "ATTACH --mux tmux :ds" \
     "$(cat "$attach_probe_log")"
   if [[ -n "$REAL_PYTHON3" ]]; then
     # A login reads the snippet from $ZDOTDIR/.zshrc; -d skips the global rc
@@ -7630,7 +7630,7 @@ EOF
       _files() {
         print -r -- FILES
       }
-      words=(ds @)
+      words=(ds workh)
       CURRENT=2
       _ds
       print -r -- --
@@ -7658,19 +7658,19 @@ EOF
       CURRENT=5
       _ds
       print -r -- session-save:
-      words=(ds -k save "")
+      words=(ds -k :save "")
       CURRENT=4
       _ds
     ' zsh "$zsh_init_file"
   )
   _assert_contains "ds init zsh: dynamic host completion expands glob variables" \
-    "@workhost" "$zsh_completion_output"
+    "workhost" "$zsh_completion_output"
   _assert_not_contains "ds init zsh: wildcard host patterns are not completed" \
-    "@dev*" "$zsh_completion_output"
+    "dev*" "$zsh_completion_output"
   _assert_contains "ds init zsh: dynamic script profile completion expands glob variables" \
-    "dev" "$zsh_completion_output"
+    ":dev" "$zsh_completion_output"
   _assert_contains "ds init zsh: dynamic data profile completion expands glob variables" \
-    "data" "$zsh_completion_output"
+    ":data" "$zsh_completion_output"
   _assert_contains "ds init zsh: completes the resurrect command" \
     "resurrect" "$zsh_completion_output"
   _assert_contains "ds init zsh: completes resurrect subcommands" \
@@ -7683,8 +7683,8 @@ EOF
     $'begin:\nafter-save:' "$zsh_completion_output"
   _assert_contains "ds init zsh: resurrect save offers nothing after its path" \
     $'after-save:\nsession-save:' "$zsh_completion_output"
-  _assert_contains "ds init zsh: a session named save completes normally" \
-    $'session-save:\n--list' "$zsh_completion_output"
+  _assert_contains "ds init zsh: options can follow the local session named save" \
+    $'session-save:\n--mux' "$zsh_completion_output"
 else
   echo "  SKIP: zsh not installed"
 fi
@@ -7693,9 +7693,9 @@ fi
 result=$("$SCRIPT_DIR/../bin/ds" init fish 2>&1 || true)
 _assert_contains "ds init fish: unsupported shell" "supported: bash, zsh" "$result"
 
-# init with @host → error
-result=$("$SCRIPT_DIR/../bin/ds" init bash @myhost 2>&1 || true)
-_assert_contains "ds init @host: rejects remote host" "does not support remote" "$result"
+# init with a host address → error
+result=$("$SCRIPT_DIR/../bin/ds" init bash myhost 2>&1 || true)
+_assert_contains "ds init a host address: rejects remote host" "does not take a session address" "$result"
 
 # Restore DS_SOURCED for remaining in-process tests
 export DS_SOURCED=1
@@ -7894,10 +7894,10 @@ _run_remote() {
 # arbitrary session name must dispatch remotely without reaching live SSH.
 : >"$REMOTE_LOG"
 : >"$TERMNAV_LOG"
-result=$(DS_SOURCED='' "$SCRIPT_DIR/../bin/ds" myarbitrarysession @server1 2>&1 || true)
-_assert_not_contains "ds nonexistent-profile @host: no profile error" "unknown profile" "$result"
-_assert_contains "ds arbitrary session @host: reaches SSH" 'SSH_HOST=server1' "$(cat "$REMOTE_LOG")"
-_assert_contains "ds arbitrary session @host: uses navigation provider" $'ssh\n-t\n--\nserver1\n' "$(cat "$TERMNAV_LOG")"
+result=$(DS_SOURCED='' "$SCRIPT_DIR/../bin/ds" server1:myarbitrarysession 2>&1 || true)
+_assert_not_contains "ds arbitrary remote session: no profile error" "unknown profile" "$result"
+_assert_contains "ds arbitrary remote session: reaches SSH" 'SSH_HOST=server1' "$(cat "$REMOTE_LOG")"
+_assert_contains "ds arbitrary remote session: uses navigation provider" $'ssh\n-t\n--\nserver1\n' "$(cat "$TERMNAV_LOG")"
 
 # The native Herdr launcher should bypass ds's tmux profiles and state logic.
 herdr_log="$MOCK_BIN/herdr.log"
@@ -7989,25 +7989,25 @@ if [[ -n $REAL_PYTHON3 ]]; then
     'session attach ds' "$(cat "$herdr_log")"
 fi
 
-_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" dev-work_2
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" :dev-work_2
 _assert_exit "Herdr local: preference selects Herdr" 0 "$herdr_rc"
 _assert_eq "Herdr local: keeps full native name without applying tmux profiles" \
   'session attach dev-work_2' "$(cat "$herdr_log")"
 
-_run_herdr_ds "$ds_cli" --mux herdr help
+_run_herdr_ds "$ds_cli" --mux herdr :help
 _assert_exit "Herdr local: literal help name works" 0 "$herdr_rc"
 _assert_eq "Herdr local: avoids native attach's help keyword" '--session help' "$(cat "$herdr_log")"
 
-_run_herdr_ds DOTFILES_MUX=herdr MOCK_SESSIONS=ds "$ds_cli" --mux tmux ds
+_run_herdr_ds DOTFILES_MUX=herdr MOCK_SESSIONS=ds "$ds_cli" --mux tmux :ds
 _assert_exit "Herdr local: explicit tmux overrides the preference" 0 "$herdr_rc"
 _assert_contains "Herdr local: explicit tmux actually attaches" 'attach-session -t' "$(cat "$TMUX_LOG")"
 _assert_eq "Herdr local: explicit tmux never invokes Herdr" '' "$(cat "$herdr_log")"
 
-_run_herdr_ds DOTFILES_MUX=herdr TMUX=/tmp/ds-test-tmux,1,0 "$ds_cli" ds
+_run_herdr_ds DOTFILES_MUX=herdr TMUX=/tmp/ds-test-tmux,1,0 "$ds_cli" :ds
 _assert_exit "Herdr local: preference does not override an existing tmux context" 0 "$herdr_rc"
 _assert_eq "Herdr local: existing tmux path does not nest Herdr" '' "$(cat "$herdr_log")"
 
-_run_herdr_ds "$ds_cli" --mux herdr 'bad:name'
+_run_herdr_ds "$ds_cli" --mux herdr ':bad:name'
 _assert_exit "Herdr local: invalid session name exits before launching" 1 "$herdr_rc"
 _assert_eq "Herdr local: no native command on an invalid name" '' "$(cat "$herdr_log")"
 
@@ -8066,7 +8066,7 @@ if command -v jq >/dev/null 2>&1; then
   _assert_eq 'Herdr kill: stops the named server without deleting saved layout' \
     $'session list --json\n--session -h server stop' "$(cat "$herdr_log")"
 
-  _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_inventory" "$ds_cli" --mux herdr -k DS
+  _run_herdr_ds "MOCK_HERDR_SESSIONS=$herdr_inventory" "$ds_cli" --mux herdr -k :DS
   _assert_exit 'Herdr kill: case-only mismatch does not stop a server' 1 "$herdr_rc"
   _assert_eq 'Herdr kill: case-only mismatch performs only inventory lookup' 'session list --json' "$(cat "$herdr_log")"
 
@@ -8096,10 +8096,10 @@ if command -v jq >/dev/null; then
   _assert_eq "Herdr pane: exact context is queried but never attached again" \
     $'--session ds status server --json\npane process-info --pane wA:pB' "$(cat "$herdr_log")"
 
-  _run_herdr_ds "${herdr_context[@]}" "$ds_cli" another
+  _run_herdr_ds "${herdr_context[@]}" "$ds_cli" :another
   _assert_exit "Herdr pane: different session cannot be attached while nested" 1 "$herdr_rc"
   _assert_contains 'Herdr pane: different session tells the user how to retry' \
-    'Detach, then run: ds --mux herdr another' "$herdr_output"
+    'Detach, then run: ds --mux herdr :another' "$herdr_output"
   _assert_not_contains "Herdr pane: no attachment to another session" 'session attach' "$(cat "$herdr_log")"
 
   _run_herdr_ds "${herdr_context[@]}" "MOCK_HERDR_SESSIONS=$herdr_inventory" "$ds_cli" -k
@@ -8118,7 +8118,7 @@ if command -v jq >/dev/null; then
   _assert_eq 'Herdr pane: active identity beats inherited tmux' 'session list --json' "$(cat "$herdr_log")"
   _assert_eq 'Herdr pane: inherited tmux env is not queried' '' "$(cat "$TMUX_LOG")"
 
-  _run_herdr_ds "${herdr_context[@]}" TERM_PROGRAM=WezTerm DOTFILES_MUX=tmux MOCK_SESSIONS=ds "$ds_cli" -k ds
+  _run_herdr_ds "${herdr_context[@]}" TERM_PROGRAM=WezTerm DOTFILES_MUX=tmux MOCK_SESSIONS=ds "$ds_cli" -k :ds
   _assert_exit 'Herdr pane: a leaked context in a GUI does not redirect a tmux kill' 0 "$herdr_rc"
   _assert_eq 'Herdr pane: leaked context never queries Herdr' '' "$(cat "$herdr_log")"
   _assert_contains 'Herdr pane: leaked context leaves tmux as the selected backend' \
@@ -8137,37 +8137,37 @@ if command -v jq >/dev/null; then
   _assert_eq "Herdr pane: stale ID does not fall back to tmux" '' "$(cat "$TMUX_LOG")"
 fi
 
-_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" --mux herdr @server1 -c ssh -L 8001:8000 -R 9000:9001
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" --mux herdr server1 -c ssh -L 8001:8000 -R 9000:9001
 _assert_exit "Herdr SSH: default session dispatch succeeds" 0 "$herdr_rc"
 _assert_contains "Herdr SSH: uses the same SSH forward argv" \
   'SSH_ARGS=-t -L 8001:localhost:8000 -R 9000:localhost:9001 -- server1' "$(cat "$REMOTE_LOG")"
-_assert_contains "Herdr SSH: remote args include explicit mux and literal ds" \
-  '--mux\ herdr\ ds' "$(cat "$REMOTE_LOG")"
+_assert_contains "Herdr SSH: remote args include explicit mux and the local ds address" \
+  '--mux\ herdr\ :ds' "$(cat "$REMOTE_LOG")"
 _assert_eq "Herdr SSH: no need for a local Herdr binary or Termnav relay" '' "$(cat "$herdr_log" "$TERMNAV_LOG")"
 
-_run_herdr_ds "$ds_cli" --mux herdr dev-next @server1 -c ssh
+_run_herdr_ds "$ds_cli" --mux herdr server1:dev-next -c ssh
 _assert_exit "Herdr SSH: named session dispatch succeeds" 0 "$herdr_rc"
 _assert_contains "Herdr SSH: named native session crosses SSH unchanged" \
-  '--mux\ herdr\ dev-next' "$(cat "$REMOTE_LOG")"
+  '--mux\ herdr\ :dev-next' "$(cat "$REMOTE_LOG")"
 
-_run_herdr_ds HERDR_ENV=1 "$ds_cli" --mux herdr -l @server1 -c ssh
+_run_herdr_ds HERDR_ENV=1 "$ds_cli" --mux herdr -l server1 -c ssh
 _assert_exit 'Herdr SSH: remote list is allowed from a local Herdr pane' 0 "$herdr_rc"
 _assert_contains 'Herdr SSH: list keeps the explicit mux on the peer' \
   '--mux\ herdr\ -l' "$(cat "$REMOTE_LOG")"
 _assert_eq 'Herdr SSH: list never inspects local sessions' '' "$(cat "$herdr_log" "$TMUX_LOG")"
 
-_run_herdr_ds "$ds_cli" --mux herdr -k --target project.v2 @server1 -c ssh
+_run_herdr_ds "$ds_cli" --mux herdr -k --target project.v2 server1 -c ssh
 _assert_exit 'Herdr SSH: exact stop dispatches safely' 0 "$herdr_rc"
 _assert_contains 'Herdr SSH: stop sends the explicit mux, exact name, and action' \
   '--mux\ herdr\ -k\ --target\ project.v2' "$(cat "$REMOTE_LOG")"
 
-_run_herdr_ds DOTFILES_MUX=herdr TMUX=/tmp/local-tmux,1,0 "$ds_cli" dev @server1 -c ssh
+_run_herdr_ds DOTFILES_MUX=herdr TMUX=/tmp/local-tmux,1,0 "$ds_cli" server1:dev -c ssh
 _assert_exit 'Herdr SSH: remote attach honors the preference even from a local tmux pane' 0 "$herdr_rc"
 _assert_contains 'Herdr SSH: preference becomes an explicit mux on the peer' \
-  '--mux\ herdr\ dev' "$(cat "$REMOTE_LOG")"
+  '--mux\ herdr\ :dev' "$(cat "$REMOTE_LOG")"
 _assert_eq 'Herdr SSH: preferred attach does not use the tmux relay' '' "$(cat "$TERMNAV_LOG")"
 
-_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" --mux tmux dev @server1 -c ssh
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" --mux tmux server1:dev -c ssh
 _assert_exit 'Herdr SSH: explicit tmux still wins over the preference' 0 "$herdr_rc"
 _assert_contains "Herdr SSH: ordinary tmux attach still uses the existing relay" \
   $'ssh\n-t\n--\nserver1\n' "$(cat "$TERMNAV_LOG")"
@@ -8204,10 +8204,10 @@ for et_herdr_shell in bash zsh; do
   DS_STATE_DIR="$et_herdr_state" env -u DS_SOURCED "$ds_cli" init "$et_herdr_shell" \
     >"$et_herdr_fixture/$et_herdr_shell.init"
   _run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_HANDOFF_STATE="$et_herdr_state" "$ds_cli" \
-    dev-next @server1 -c et -L 8001:8000 -R 9000:9001
+    server1:dev-next -c et -L 8001:8000 -R 9000:9001
   _assert_exit "Herdr ET ($et_herdr_shell): dispatch with preference succeeds" 0 "$herdr_rc"
   _assert_eq "Herdr ET ($et_herdr_shell): writes the selected mux and exact session on the peer" \
-    $'--mux\nherdr\ndev-next' "$(cat "$et_herdr_state/attach-next" 2>/dev/null || true)"
+    $'--mux\nherdr\n:dev-next' "$(cat "$et_herdr_state/attach-next" 2>/dev/null || true)"
   _assert_eq "Herdr ET ($et_herdr_shell): preserves both forwards with long ET flags" \
     $'ET_ARG=--tunnel\nET_ARG=8001:8000\nET_ARG=--reversetunnel\nET_ARG=9000:9001\nET_ARG=server1' \
     "$(grep '^ET_ARG=' "$REMOTE_LOG")"
@@ -8245,7 +8245,7 @@ for et_herdr_shell in bash zsh; do
   _assert_file_missing "Herdr ET ($et_herdr_shell): consumes the handoff" "$et_herdr_state/attach-next"
 
   if [[ -x "$et_herdr_bin/jq" ]]; then
-    _run_herdr_ds MOCK_SSH_HANDOFF_STATE="$et_herdr_state" "$ds_cli" --mux herdr -l @server1 -c et
+    _run_herdr_ds MOCK_SSH_HANDOFF_STATE="$et_herdr_state" "$ds_cli" --mux herdr -l server1 -c et
     _assert_exit "Herdr ET ($et_herdr_shell): remote list dispatches" 0 "$herdr_rc"
     _assert_eq "Herdr ET ($et_herdr_shell): list retains the explicit mux" \
       $'--mux\nherdr\n-l' "$(cat "$et_herdr_state/attach-next")"
@@ -8262,52 +8262,54 @@ for et_herdr_shell in bash zsh; do
 done
 
 printf '%s\n' 'herdr-et-test et' >"$CONF_DIR/connect-herdr-test.conf"
-_run_herdr_ds MOCK_SSH_READ_STDIN=1 "$ds_cli" --mux herdr @herdr-et-test
+_run_herdr_ds MOCK_SSH_READ_STDIN=1 "$ds_cli" --mux herdr herdr-et-test
 _assert_exit "Herdr ET: honors the configured ET transport" 0 "$herdr_rc"
 _assert_contains "Herdr ET: sends the default session name and mux" \
-  $'SSH_STDIN[0]=--mux\nSSH_STDIN[1]=herdr\nSSH_STDIN[2]=ds' "$(cat "$REMOTE_LOG")"
+  $'SSH_STDIN[0]=--mux\nSSH_STDIN[1]=herdr\nSSH_STDIN[2]=:ds' "$(cat "$REMOTE_LOG")"
 _assert_contains "Herdr ET: connects without an explicit transport flag" \
   'ET_ARGS=herdr-et-test' "$(cat "$REMOTE_LOG")"
 
-_run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_READ_STDIN=1 "$ds_cli" @herdr-et-test
+_run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_READ_STDIN=1 "$ds_cli" herdr-et-test
 _assert_exit 'Herdr ET: preference selects the default session without flags' 0 "$herdr_rc"
 _assert_eq 'Herdr ET: bare remote attach sends the Herdr mux and native ds name' \
-  $'SSH_STDIN[0]=--mux\nSSH_STDIN[1]=herdr\nSSH_STDIN[2]=ds' "$(grep '^SSH_STDIN\[' "$REMOTE_LOG")"
+  $'SSH_STDIN[0]=--mux\nSSH_STDIN[1]=herdr\nSSH_STDIN[2]=:ds' "$(grep '^SSH_STDIN\[' "$REMOTE_LOG")"
 _assert_contains 'Herdr ET: preference does not change the host transport' 'ET_ARGS=herdr-et-test' "$(cat "$REMOTE_LOG")"
 
-_run_herdr_ds DOTFILES_MUX=herdr HERDR_ENV=1 MOCK_SSH_READ_STDIN=1 "$ds_cli" @herdr-et-test
+_run_herdr_ds DOTFILES_MUX=herdr HERDR_ENV=1 MOCK_SSH_READ_STDIN=1 "$ds_cli" herdr-et-test
 _assert_exit 'Herdr ET: preferred attach still refuses nested Herdr' 1 "$herdr_rc"
 _assert_eq 'Herdr ET: refused nested attach does not contact the host' '' "$(cat "$REMOTE_LOG")"
 
-_run_herdr_ds DOTFILES_MUX=tmux MOCK_SSH_READ_STDIN=1 "$ds_cli" @herdr-et-test
+_run_herdr_ds DOTFILES_MUX=tmux MOCK_SSH_READ_STDIN=1 "$ds_cli" herdr-et-test
 _assert_exit 'ET: tmux preference uses the existing transport' 0 "$herdr_rc"
-_assert_eq 'ET: tmux preference keeps the legacy payload' \
-  'SSH_STDIN[0]=ds' "$(grep '^SSH_STDIN\[' "$REMOTE_LOG")"
+_assert_eq 'ET: tmux preference uses a local address on the peer' \
+  'SSH_STDIN[0]=:ds' "$(grep '^SSH_STDIN\[' "$REMOTE_LOG")"
 
-for et_one_shot in '-l' '-k dev' '--no-attach' '--share-via upterm'; do
+for et_one_shot in '-l' '-k herdr-et-test:dev' '--no-attach' '--share-via upterm'; do
   read -r -a et_args <<<"$et_one_shot"
-  _run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_READ_STDIN=1 "$ds_cli" "${et_args[@]}" @herdr-et-test
+  [[ "$et_one_shot" == -k* ]] || et_args+=(herdr-et-test)
+  _run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_READ_STDIN=1 "$ds_cli" "${et_args[@]}"
   _assert_exit "Herdr preference: remote $et_one_shot keeps the default path" 0 "$herdr_rc"
   _assert_not_contains "Herdr preference: remote $et_one_shot needs explicit mux selection" \
     'SSH_STDIN[0]=--mux' "$(cat "$REMOTE_LOG")"
 done
 
-_run_herdr_ds "$ds_cli" --mux herdr dev @server1 -c autossh
+_run_herdr_ds "$ds_cli" --mux herdr server1:dev -c autossh
 _assert_exit 'Herdr autossh: interactive attach uses the bundled transport' 0 "$herdr_rc"
 _assert_contains 'Herdr autossh: connect runs the explicit remote mux command' \
-  '--mux\ herdr\ dev' "$(cat "$REMOTE_LOG")"
+  '--mux\ herdr\ :dev' "$(cat "$REMOTE_LOG")"
 _assert_contains 'Herdr autossh: interactive PTY behavior is preserved' \
   'AUTOSSH_ARGS=-M0 server1 -t' "$(cat "$REMOTE_LOG")"
 
-for herdr_one_shot in '-l' '-k dev' '--target dev --no-attach'; do
+for herdr_one_shot in '-l' '-k server1:dev' '--target dev --no-attach'; do
   read -r -a herdr_args <<<"$herdr_one_shot"
-  _run_herdr_ds "$ds_cli" --mux herdr "${herdr_args[@]}" @server1 -c autossh
+  [[ "$herdr_one_shot" == -k* ]] || herdr_args+=(server1)
+  _run_herdr_ds "$ds_cli" --mux herdr "${herdr_args[@]}" -c autossh
   _assert_exit "Herdr autossh: $herdr_one_shot uses one-shot SSH" 0 "$herdr_rc"
   _assert_contains "Herdr autossh: $herdr_one_shot runs an SSH command" 'SSH_ARGS=-t -- server1' "$(cat "$REMOTE_LOG")"
   _assert_not_contains 'Herdr autossh: one-shot operations cannot be replayed' 'AUTOSSH_ARGS' "$(cat "$REMOTE_LOG")"
 done
 
-_run_herdr_ds "$ds_cli" --mux herdr dev @server1 -c unsupported
+_run_herdr_ds "$ds_cli" --mux herdr server1:dev -c unsupported
 _assert_exit "Herdr: an unsupported transport still fails closed" 1 "$herdr_rc"
 _assert_eq "Herdr: unsupported transport does not connect" '' "$(cat "$REMOTE_LOG")"
 rm -f "$CONF_DIR/connect-herdr-test.conf"
@@ -8356,18 +8358,18 @@ _assert_contains "ssh remote: prefers invoking shell" "command -v zsh" "$remote_
 _assert_contains "ssh remote: passes zsh shell env" "DS_SHELL_NAME=zsh zsh -lc" "$remote_log"
 _assert_contains "ssh remote: retains bash fallback" "DS_SHELL_NAME=bash bash -lc" "$remote_log"
 
-# Test default session is explicit in remote args, matching `ds ds @host`.
+# Test that the peer always receives an explicitly local address.
 result=$(_run_remote "HOST=server1 ACTION=session SESSION=ds \
     CONNECT_OVERRIDE=")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
 # shellcheck disable=SC2016 # The assertion checks remote-shell source text.
 _assert_contains "ssh remote default: runs resolved ds" 'exec\ \"\$remote_ds\"' "$remote_log"
-_assert_contains "ssh remote default: passes ds session" 'ds' "$remote_log"
+_assert_contains "ssh remote default: passes ds session" ':ds' "$remote_log"
 
 # An omitted local session still means the default remote `ds` session.
 result=$(_run_remote "HOST=server1 ACTION=session CONNECT_OVERRIDE=")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "ssh remote omitted session: passes ds session" 'ds' "$remote_log"
+_assert_contains "ssh remote omitted session: passes ds session" ':ds' "$remote_log"
 
 # Connect plugins receive the same normalized default session for handoff.
 cat >"$CONF_DIR/connect-capture.sh" <<'EOF'
@@ -8447,7 +8449,7 @@ _assert_eq "upterm remote state: falls back to uname when hostname is unavailabl
 
 result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=session SESSION=dev CONNECT_OVERRIDE=et")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et remote session: seeds session action" "SSH_STDIN[0]=dev" "$remote_log"
+_assert_contains "et remote session: seeds a local address on the peer" "SSH_STDIN[0]=:dev" "$remote_log"
 _assert_contains "et remote session: opens ET transport" "ET_ARGS=server1" "$remote_log"
 _assert_contains "et remote session: resolves XDG state on the peer" 'XDG_STATE_HOME' "$remote_log"
 _assert_not_contains "et remote session: does not leak local state path" "$DS_STATE_DIR" "$remote_log"
@@ -8642,7 +8644,7 @@ _assert_not_contains "et remote session: handoff failure does not open ET" \
   "ET_ARGS=" "$remote_log"
 set +e
 result=$(HOME="$TEST_HOME" DS_LIB_DIR="$CONF_DIR" DS_STATE_DIR="$DS_STATE_DIR" \
-  DS_SOURCED='' MOCK_SSH_FAIL=1 "$SCRIPT_DIR/../bin/ds" dev @server1 -c et 2>&1)
+  DS_SOURCED='' MOCK_SSH_FAIL=1 "$SCRIPT_DIR/../bin/ds" server1:dev -c et 2>&1)
 rc=$?
 set -e
 _assert_exit "et remote session: handoff failure propagates" 1 "$rc"
@@ -8651,7 +8653,7 @@ _assert_contains "et remote session: propagated failure stays actionable" \
 
 result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=session SESSION=dev CONNECT_OVERRIDE=et DS_SHARE_VIA=upterm DS_NO_ATTACH=1")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et remote session: preserves session" "SSH_STDIN[0]=dev" "$remote_log"
+_assert_contains "et remote session: preserves session" "SSH_STDIN[0]=:dev" "$remote_log"
 _assert_contains "et remote session: preserves share modifier" "SSH_STDIN[1]=--share-via" "$remote_log"
 _assert_contains "et remote session: preserves share value" "SSH_STDIN[2]=upterm" "$remote_log"
 _assert_contains "et remote session: preserves no-attach modifier" "SSH_STDIN[3]=--no-attach" "$remote_log"
@@ -8663,14 +8665,14 @@ _assert_contains "et remote list: seeds list action" "SSH_STDIN[0]=-l" "$remote_
 result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=kill SESSION=dev-work CONNECT_OVERRIDE=et")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
 _assert_contains "et remote kill: seeds kill action" "SSH_STDIN[0]=-k" "$remote_log"
-_assert_contains "et remote kill: preserves target" "SSH_STDIN[1]=dev-work" "$remote_log"
+_assert_contains "et remote kill: preserves target" "SSH_STDIN[1]=:dev-work" "$remote_log"
 
-result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=kill SESSION='dev work*' CONNECT_OVERRIDE=et")
+result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=kill TARGET_LITERAL=1 SESSION='dev work*' CONNECT_OVERRIDE=et")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
 _assert_contains "et remote kill: keeps spaced target in one argument" \
-  "SSH_STDIN[1]=dev work*" "$remote_log"
+  "SSH_STDIN[2]=dev work*" "$remote_log"
 
-result=$(_run_remote "HOST=server1 ACTION=kill SESSION=\$'dev\\nwork' CONNECT_OVERRIDE=et")
+result=$(_run_remote "HOST=server1 ACTION=kill TARGET_LITERAL=1 SESSION=\$'dev\\nwork' CONNECT_OVERRIDE=et")
 _assert_contains "et remote kill: rejects newline-delimited target" \
   "ET handoff arguments cannot contain newlines" "$result"
 
@@ -8725,13 +8727,13 @@ _assert_contains "remote share backend: passes --share-via" "--share-via" "$remo
 _assert_contains "remote share backend: passes upterm" "upterm" "$remote_log"
 _assert_contains "remote share backend: passes --no-attach" "--no-attach" "$remote_log"
 
-# --share/--unshare with @host are refused before any connection. _remote has
+# --share/--unshare with a remote host are refused before any connection. _remote has
 # no share mapping, so a pass-through would run a bare remote ds that attaches
 # to the default session. The ET case also proves no connect plugin ran: it
 # would seed its handoff over ssh and then run et, both of which log.
-for _share_cli in "--share dev @server1" "--unshare dev @server1" \
-  "--share @server1" "--share dev @server1 -c et" \
-  "--share dev @server1 --share-via upterm"; do
+for _share_cli in "--share server1:dev" "--unshare server1:dev" \
+  "--share server1" "--share server1:dev -c et" \
+  "--share server1:dev --share-via upterm"; do
   : >"$REMOTE_LOG"
   set +e
   # shellcheck disable=SC2086 # Each case is a word-split argument list.
@@ -8754,16 +8756,16 @@ unset _share_cli
 : >"$REMOTE_LOG"
 set +e
 result=$(HOME="$TEST_HOME" DS_LIB_DIR="$CONF_DIR" DS_STATE_DIR="$DS_STATE_DIR" \
-  DS_SOURCED='' "$SCRIPT_DIR/../bin/ds" dev @server1 --share-via upterm 2>&1)
+  DS_SOURCED='' "$SCRIPT_DIR/../bin/ds" server1:dev --share-via upterm 2>&1)
 rc=$?
 set -e
-_assert_exit "ds dev @server1 --share-via upterm: dispatches" 0 "$rc"
+_assert_exit "ds server1:dev --share-via upterm: dispatches" 0 "$rc"
 remote_log=$(cat "$REMOTE_LOG")
-_assert_contains "ds dev @server1 --share-via upterm: connects" \
+_assert_contains "ds server1:dev --share-via upterm: connects" \
   "SSH_HOST=server1" "$remote_log"
 # The SSH mock records the %q-encoded remote command.
-_assert_contains "ds dev @server1 --share-via upterm: passes backend" \
-  'dev\ --share-via\ upterm' "$remote_log"
+_assert_contains "ds server1:dev --share-via upterm: passes backend" \
+  ':dev\ --share-via\ upterm' "$remote_log"
 
 # Array env-for-command (VAR=(a b) cmd) only works single-element in bash,
 # so split assignments with `;` for the FORWARDS / R_FORWARDS array setup.
@@ -9272,7 +9274,7 @@ HOME="$_runtime_home" \
   DS_SHELL_NAME="bash" \
   DS_SOURCED="" \
   DS_TEST_TMUX_LOG="$_runtime_tmux_log" \
-  "$_install_prefix/bin/ds" dev --no-attach
+  "$_install_prefix/bin/ds" :dev --no-attach
 _assert_contains "installed symlink loads checkout-owned plugins" \
   "split-window" "$(cat "$_runtime_tmux_log")"
 
@@ -9284,7 +9286,7 @@ HOME="$_runtime_home" \
   DS_SHELL_NAME="bash" \
   DS_SOURCED="" \
   DS_TEST_TMUX_LOG="$_curl_runtime_tmux_log" \
-  "$_curl_prefix/bin/ds" dev-curl --no-attach
+  "$_curl_prefix/bin/ds" :dev-curl --no-attach
 _assert_contains "curl-installed symlink loads managed-checkout plugins" \
   "split-window" "$(cat "$_curl_runtime_tmux_log")"
 
@@ -9301,7 +9303,7 @@ HOME="$_runtime_home" \
   DS_SHELL_NAME="bash" \
   DS_SOURCED="" \
   DS_TEST_TMUX_LOG="$_runtime_tmux_log" \
-  "$_install_prefix/bin/ds" overlay --no-attach
+  "$_install_prefix/bin/ds" :overlay --no-attach
 _assert_contains "installed symlink loads an XDG profile overlay" \
   "rename-window -t overlay:1 overlay-fixture" \
   "$(cat "$_runtime_tmux_log")"
@@ -9322,7 +9324,7 @@ HOME="$_package_home" \
   DS_SHELL_NAME="bash" \
   DS_SOURCED="" \
   DS_TEST_TMUX_LOG="$_package_tmux_log" \
-  "$_package_root/bin/ds" dev --no-attach
+  "$_package_root/bin/ds" :dev --no-attach
 _assert_contains "external package copy retains namespaced plugin discovery" \
   "split-window" "$(cat "$_package_tmux_log")"
 
@@ -9480,24 +9482,24 @@ _assert_eq "nonl: zsh completion guards both config loops" "2" "$_nonl_zsh_guard
 # Session names outside [A-Za-z0-9_-] are rejected at parse time: tmux would
 # rewrite them at creation, leaving a session ds can never re-find.
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" 'a:b' --no-attach 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" ':a:b' --no-attach 2>&1) || _robust_rc=$?
 _assert_exit "session names: colon rejected" 1 "$_robust_rc"
 _assert_contains "session names: colon error is actionable" "invalid session name 'a:b'" "$_robust_out"
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" 'c.d' --no-attach 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" ':c.d' --no-attach 2>&1) || _robust_rc=$?
 _assert_exit "session names: dot rejected" 1 "$_robust_rc"
 _assert_contains "session names: dot error is actionable" "invalid session name 'c.d'" "$_robust_out"
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" 'with space' --no-attach 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" ':with space' --no-attach 2>&1) || _robust_rc=$?
 _assert_exit "session names: space rejected" 1 "$_robust_rc"
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" MOCK_SESSIONS="" "$SCRIPT_DIR/../bin/ds" valid-name_1 --no-attach 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" MOCK_SESSIONS="" "$SCRIPT_DIR/../bin/ds" :valid-name_1 --no-attach 2>&1) || _robust_rc=$?
 _assert_exit "session names: valid name accepted" 0 "$_robust_rc"
 
 # A failed tmux new-session must fail ds instead of configuring a phantom.
 _reset_tmux_log
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" MOCK_TMUX_NEW_SESSION_FAIL=1 MOCK_SESSIONS="" "$SCRIPT_DIR/../bin/ds" fresh --no-attach 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" MOCK_TMUX_NEW_SESSION_FAIL=1 MOCK_SESSIONS="" "$SCRIPT_DIR/../bin/ds" :fresh --no-attach 2>&1) || _robust_rc=$?
 _assert_exit "new-session failure: ds exits nonzero" 1 "$_robust_rc"
 _assert_contains "new-session failure: creation was attempted" "new-session -d -s fresh" "$(_tmux_log)"
 _assert_not_contains "new-session failure: no setup after failed create" "set-environment" "$(_tmux_log)"
@@ -9508,7 +9510,7 @@ _reset_tmux_log
 _race_winner_file="$(_tmpdir)/race-winner"
 rm -f "$_race_winner_file"
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" MOCK_TMUX_NEW_SESSION_FAIL=1 MOCK_TMUX_RACE_WINNER_FILE="$_race_winner_file" MOCK_SESSIONS="" "$SCRIPT_DIR/../bin/ds" chat-racesesh 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" MOCK_TMUX_NEW_SESSION_FAIL=1 MOCK_TMUX_RACE_WINNER_FILE="$_race_winner_file" MOCK_SESSIONS="" "$SCRIPT_DIR/../bin/ds" :chat-racesesh 2>&1) || _robust_rc=$?
 _assert_exit "create race: ds exits zero" 0 "$_robust_rc"
 _race_log=$(_tmux_log)
 _assert_contains "create race: creation was attempted" "new-session -d -s chat-racesesh" "$_race_log"
@@ -9519,20 +9521,20 @@ _assert_not_contains "create race: duplicate noise stays silent" "new-session fa
 
 # Repeated session/host args are a mistake, not last-wins.
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" prod db --no-attach 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" :prod :db --no-attach 2>&1) || _robust_rc=$?
 _assert_exit "dup args: two session names rejected" 1 "$_robust_rc"
-_assert_contains "dup args: session error message" "only one session name allowed" "$_robust_out"
+_assert_contains "dup args: session error message" "only one address allowed" "$_robust_out"
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" @a @b 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" a b 2>&1) || _robust_rc=$?
 _assert_exit "dup args: two hosts rejected" 1 "$_robust_rc"
-_assert_contains "dup args: host error message" "only one @host allowed" "$_robust_out"
+_assert_contains "dup args: host error message" "only one address allowed" "$_robust_out"
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" @ @b 2>&1) || _robust_rc=$?
-_assert_exit "dup args: bare @ then host rejected" 1 "$_robust_rc"
-_assert_contains "dup args: bare @ dup error message" "only one @host allowed" "$_robust_out"
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" @b 2>&1) || _robust_rc=$?
+_assert_exit "legacy @host address is rejected" 1 "$_robust_rc"
+_assert_contains "legacy @host rejection is actionable" "without a leading @" "$_robust_out"
 : >"$REMOTE_LOG"
 _robust_rc=0
-_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" dev @definitely-not-configured-xyz 2>&1) || _robust_rc=$?
+_robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" definitely-not-configured-xyz:dev 2>&1) || _robust_rc=$?
 _assert_exit "dup args: single session plus host accepted" 0 "$_robust_rc"
 _assert_contains "dup args: single host dispatched" "SSH_HOST=definitely-not-configured-xyz" "$(cat "$REMOTE_LOG")"
 
@@ -9580,7 +9582,7 @@ exec "$REAL_TMUX" -L "$_robust_sock" -f /dev/null "\$@"
 EOF
   chmod +x "$_robust_bin/tmux"
   _robust_rc=0
-  _robust_out=$(PATH="$_robust_bin:$PATH" HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" 'rej:ected' --no-attach 2>&1) || _robust_rc=$?
+  _robust_out=$(PATH="$_robust_bin:$PATH" HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" ':rej:ected' --no-attach 2>&1) || _robust_rc=$?
   _assert_exit "tmux: colon name rejected" 1 "$_robust_rc"
   _assert_contains "tmux: rejection message" "invalid session name" "$_robust_out"
   if "$REAL_TMUX" -L "$_robust_sock" -f /dev/null ls >/dev/null 2>&1; then
@@ -9589,7 +9591,7 @@ EOF
     _pass "tmux: rejected name starts no server"
   fi
   _robust_rc=0
-  PATH="$_robust_bin:$PATH" HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" oksession --no-attach >/dev/null 2>&1 || _robust_rc=$?
+  PATH="$_robust_bin:$PATH" HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" :oksession --no-attach >/dev/null 2>&1 || _robust_rc=$?
   _assert_exit "tmux: valid name creates session" 0 "$_robust_rc"
   if "$REAL_TMUX" -L "$_robust_sock" -f /dev/null has-session -t '=oksession' >/dev/null 2>&1; then
     _pass "tmux: created session is exactly findable"

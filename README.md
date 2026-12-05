@@ -6,9 +6,9 @@
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey)](#install)
 
 `ds` creates and attaches dev sessions, here or on another host, with one
-command (`ds dev`, `ds dev @myhost`). tmux is the default. Herdr TUI is an
-opt-in alternative. Remote use needs `ds` installed on both ends. tmux profiles,
-connection methods, and share backends are all pluggable.
+command (`ds :dev`, `ds myhost:dev`). tmux is the default. Herdr TUI is an
+opt-in alternative. Ordinary remote use needs `ds` installed on both ends.
+tmux profiles, connection methods, and share backends are all pluggable.
 
 Unlike tmuxinator or tmuxp, `ds` needs no YAML file per project: a layout is a
 small shell function or a one-line data row. Unlike sesh or tmux-sessionizer,
@@ -54,27 +54,28 @@ directories.
 
 ```bash
 ds                              # default session "ds" (plain tmux)
-ds dev                          # session "dev" with dev profile
-ds dev-work                     # session "dev-work" with dev profile
-ds chat                         # session "chat" with chat profile
+ds :dev                         # session "dev" with dev profile
+ds :dev-work                    # session "dev-work" with dev profile
+ds :chat                        # session "chat" with chat profile
 
-ds dev @myhost                  # dev session on remote host
-ds @myhost                      # default session on remote host
-ds @myhost -L 3011:3011         # forward local port 3011 → remote 3011 (ssh -L shorthand)
-ds @myhost -R 3333:2222         # reverse-forward remote port 3333 → local 2222 (ssh -R shorthand)
+ds myhost:dev                   # dev session on remote host
+ds myhost                       # default session on remote host
+ds myhost -L 3011:3011          # forward local port 3011 → remote 3011 (ssh -L shorthand)
+ds myhost -R 3333:2222          # reverse-forward remote port 3333 → local 2222 (ssh -R shorthand)
 
 ds -l                           # list all sessions on the selected tmux server
-ds -l @myhost                   # list sessions on remote host
+ds -l myhost                    # list sessions on remote host
 
-ds --target 'work:notes'        # attach by exact name, never create
-ds --target '@notes' @myhost    # attach to a literal name on myhost
-ds -k dev                       # kill session "dev"
-ds -k --target 'work space'     # kill one session by exact name
+ds --target 'work:notes'         # attach by exact name, never create
+ds myhost --target '@notes'      # attach to a literal name on myhost
+ds -k :dev                      # kill local session "dev"
+ds -k myhost:dev                # kill remote session "dev"
+ds -k --target 'work space'      # kill one session by exact name
 ds -k                           # kill current session (inside tmux)
 ds --killall                    # kill all ds sessions
 
 ds --share                      # share current session via upterm
-ds --share dev                  # share session "dev"
+ds --share :dev                 # share session "dev"
 ds --unshare                    # stop sharing
 ds --share-via upterm           # create/attach and share in one step
 
@@ -82,9 +83,26 @@ ds init bash                    # print Bash shell integration snippet
 ds init zsh                     # print Zsh shell integration snippet
 ```
 
+An unqualified address is a host. An empty host before the colon selects
+the local machine. Create-or-attach defaults to session `ds` when the
+name is omitted. A remote stop must specify the name, for example
+`ds -k myhost:dev`. An SSH user can be written as `user@myhost`. Put IPv6
+literals in brackets and quote the address, for example
+`ds 'user@[2001:db8::1]:dev'`.
+
+`HOST:` also means a host with no named session. Use it to attach to
+a host alias named `init` or `resurrect` without invoking the hook.
+Choose one operation per invocation.
+
+This replaces the old host marker and bare local session syntax. Update
+scripts that pass a named local session to use `:SESSION`. Update both
+ends before using SSH, autossh, or ET to run `ds` remotely. An older
+client sends an unqualified session name that a newer peer treats as a
+hostname. Reload the shell integration in open shells after updating.
+
 Listing and single-session operations work with sessions created directly by
-tmux as well as sessions created by `ds`. Bare names still use the usual
-attach-or-create behavior and the `ds` name grammar. Use `--target NAME` for
+tmux as well as sessions created by `ds`. Addresses like `:dev` and
+`myhost:dev` use attach-or-create. Use `--target NAME` for
 existing-only attach or kill, including names with spaces or names that look
 like options, hosts, or tmux IDs. Quote the operand as needed. If a session
 has an empty name, type `--target ''`. Attaching to a native session does not
@@ -99,12 +117,12 @@ default socket outside. They do not scan other sockets.
 
 ```bash
 ds --mux herdr                       # native Herdr session named ds
-ds --mux herdr work                  # native Herdr session named work
+ds --mux herdr :work                  # native Herdr session named work
 ds --mux herdr -l                    # running sessions, one native name per line
 ds --mux herdr --target work.v2      # attach only, never create or restart
-ds --mux herdr -k work               # stop the server, keeping its saved layout
-ds --mux herdr work @myhost -c ssh   # the same name on another host
-ds --mux herdr work @myhost -c et    # the same session over Eternal Terminal
+ds --mux herdr -k :work               # stop the server, keeping its saved layout
+ds --mux herdr myhost:work -c ssh   # the same name on another host
+ds --mux herdr myhost:work -c et    # the same session over Eternal Terminal
 ```
 
 Install the standalone `herdr` TUI on the host that will run the session.
@@ -118,14 +136,14 @@ workspace `ds` instead of `~` when Python 3 is available. Existing workspaces
 and directory-based labels for projects are unchanged.
 
 Set `DOTFILES_MUX=herdr` on the machine running `ds`. It selects Herdr for
-local session commands outside tmux and for remote attaches like `ds @nas`
-or `ds work @nas`. The host's configured transport is unchanged. Use
+local session commands outside tmux and for remote attaches like `ds nas`
+or `ds nas:work`. The host's configured transport is unchanged. Use
 `--mux tmux` or `--mux herdr` to override. Plain SSH auto-attach and remote
 management without an explicit mux still use tmux. Remote Herdr supports
 SSH, autossh, and ET.
 For a Herdr one-shot operation such as listing or stopping, an autossh host
 uses plain SSH so a dropped connection cannot replay the operation.
-When the host already selects ET, `ds @myhost` uses it without `-c et`.
+When the host already selects ET, `ds myhost` uses it without `-c et`.
 ET uses the same shell-startup handoff as tmux, including the same
 requirements for the remote shell described below. The separate
 [`herdr-remote` method](#optional-local-herdr-client) is opt-in.
@@ -135,19 +153,19 @@ Use `herdr session list` to see stopped layouts too. Install `jq` on the
 session host for the inventory and pane-context checks. An untargeted
 `ds -k` stops the current session only from a verified Herdr pane. Stopping
 ends its live pane processes but does not delete the saved layout. A normal
-`ds NAME` can restart a stopped session. Use `--target NAME --no-attach` to
+`ds :NAME` can restart a stopped session. Use `--target NAME --no-attach` to
 check whether it is running without opening a client.
 
 Inside a Herdr pane, attaching to the verified current session is a no-op.
 Stock Herdr cannot move an attached client between named sessions from a
-pane. Detach, then run `ds NAME` from the outer shell. For an SSH or ET
-connection that exits on detach, reconnect with `ds --mux herdr NAME @HOST`.
+pane. Detach, then run `ds :NAME` from the outer shell. For an SSH or ET
+connection that exits on detach, reconnect with `ds --mux herdr HOST:NAME`.
 
 `--killall`, sharing, tmux profiles, and creating a detached server using bare
 `--no-attach` remain tmux-only. Herdr session commands do not silently fall
 back to tmux. `ds init` is shared, and `ds resurrect` stays a tmux hook.
 
-Ordinary remote commands (`@host`) need `ds` installed on the remote host:
+Ordinary remote commands (such as `ds myhost`) need `ds` installed on the remote host:
 
 - With `ssh` (the default) or `autossh`, `ds` runs the remote `ds` through a
   login shell. If that shell cannot find it, the command exits 127 with
@@ -165,7 +183,7 @@ forwards that stays up on its own, see
 
 ### Optional local Herdr client
 
-`ds --mux herdr @workstation -c herdr-remote` runs
+`ds --mux herdr workstation -c herdr-remote` runs
 `herdr --remote workstation --session ds` on the calling machine. With a
 session argument, it uses that exact name instead. The running shells,
 agents, and files stay on the session host. Herdr's local TUI can handle
@@ -185,9 +203,9 @@ Herdr keybindings and OpenSSH configuration, and it does not need remote
 `ds` or shell auto-attach. It supports ordinary create-or-attach from a
 local terminal only.
 Use ordinary SSH or ET for management, `--target`, or ds's `-L` and `-R`
-options. Pass the SSH alias as `@host`. Select the method with
+options. Pass the SSH alias as the host. Select the method with
 `-c herdr-remote` or a `connect*.conf` entry for that alias. If a host
-profile defaults to this mode, use `ds --mux herdr -l @workstation -c ssh`
+profile defaults to this mode, use `ds --mux herdr -l workstation -c ssh`
 to list its Herdr sessions without attaching.
 
 #### Carry the native connection over ET
@@ -209,11 +227,11 @@ identity, certificate, and `HostKeyAlias` settings from the ordinary SSH alias.
 Use the port the server's SSH daemon listens on if it differs from 22.
 The separate alias lets ET handle link recovery without changing the normal
 SSH keepalive. Run
-`ds --mux herdr @workstation-herdr-et -c herdr-remote` to join the same
-named session without altering the usual `ds @workstation` path.
+`ds --mux herdr workstation-herdr-et -c herdr-remote` to join the same
+named session without altering the usual `ds workstation` path.
 
 If either end uses an older ET release such as 7.0, start
-`ds --mux herdr @workstation -c et -L 12222:22` in one terminal and leave
+`ds --mux herdr workstation -c et -L 12222:22` in one terminal and leave
 it running. In the separate SSH alias above, use
 `ProxyCommand nc 127.0.0.1 12222` instead. Then start the same
 `herdr-remote` command in a second terminal. The first attachment owns the
@@ -236,8 +254,8 @@ eval "$(ds init zsh)"
 ```
 
 This provides Zsh completion plus the same SSH auto-attach behavior.
-Session name completion only queries the selected local multiplexer. It does
-not offer local names after a remote `@host` has already been entered.
+Completion offers configured hosts and local `:SESSION` candidates. It
+queries only the selected local multiplexer, never remote hosts.
 
 ### Auto-attach on SSH login
 
@@ -271,7 +289,7 @@ Host devbox-cmd
 ET applies `SetEnv` before starting the shell; plain `ssh` also needs a matching
 `AcceptEnv NO_TMUX` in the server's `sshd_config`.
 
-The same rule applies to `ds <session> @host` over ET, which leaves a one-shot
+The same rule applies to `ds host:session` over ET, which leaves a one-shot
 handoff request on the host for the ET login to pick up. A login with
 `NO_TMUX=1` or a queued command leaves the request for a later login instead of
 taking it: with `NO_TMUX=1`, a command session that logs in first can never take
@@ -326,10 +344,10 @@ Sessions are named after their profile, with an optional dash-separated instance
 | Command | Session | Profile |
 |---------|---------|---------|
 | `ds` | `ds` | ds (default) |
-| `ds ds` | `ds` | ds (default) |
-| `ds dev` | `dev` | dev |
-| `ds dev-work` | `dev-work` | dev |
-| `ds chat` | `chat` | chat |
+| `ds :ds` | `ds` | ds (default) |
+| `ds :dev` | `dev` | dev |
+| `ds :dev-work` | `dev-work` | dev |
+| `ds :chat` | `chat` | chat |
 
 The profile is resolved from the session name: split on the first `-`, and if the left side matches a known profile, that profile is used. Profile names must not contain dashes.
 
@@ -377,7 +395,7 @@ other. A `profile-<name>.sh` of the same name always overrides a row, so use a
 layout is available as
 [`examples/profile-workspace.sh`](examples/profile-workspace.sh); copy it to
 the configuration directory and run
-`DS_WORKSPACE_DIR=/path/to/project ds workspace`.
+`DS_WORKSPACE_DIR=/path/to/project ds :workspace`.
 
 ### Bundled profiles
 

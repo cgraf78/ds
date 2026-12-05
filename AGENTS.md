@@ -25,7 +25,10 @@ Single-file CLI (`bin/ds`) plus plugins. Plugin discovery
 
 Session name is the profile, `profile-instance` (split on the first
 `-`), or any other name (`ds` profile); profile names have no dashes.
-The default session is `ds` with the `ds` profile. `connect*.conf` maps
+The default session is `ds` with the `ds` profile. A positional address
+is a host (`HOST` or `HOST:SESSION`) or an explicitly local name
+(`:SESSION`). The peer receives local addresses, not the caller's remote
+address. `connect*.conf` maps
 host globs to methods (first match wins; default `ssh`). For `ssh` and
 `autossh`, `_remote` runs the remote `ds` via a login shell
 (`_remote_ds_command`); `et` seeds an `attach-next` file over ssh that
