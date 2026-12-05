@@ -11,7 +11,7 @@ from pathlib import Path
 
 DS = Path(__file__).resolve().parents[1] / "bin" / "ds"
 PTY_LOGIN = Path(__file__).with_name("pty-login.py")
-ATTACH = ("--mux", "herdr", "@host.example", "-c", "herdr-remote")
+ATTACH = ("--mux", "herdr", "host.example", "-c", "herdr-remote")
 NATIVE_ARGS = ["--remote", "host.example", "--session", "ds"]
 
 
@@ -90,7 +90,7 @@ class NativeRemote(unittest.TestCase):
 
     def test_host_profile_and_mux_preference_preserve_named_session(self) -> None:
         (self.config / "connect.conf").write_text("studio.example herdr-remote\n")
-        result = self.pty_ds("work-next", "@studio.example", DOTFILES_MUX="herdr")
+        result = self.pty_ds("studio.example:work-next", DOTFILES_MUX="herdr")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             self.calls("herdr"),
@@ -130,14 +130,15 @@ class NativeRemote(unittest.TestCase):
     def test_native_attach_does_not_drop_management_or_forwarding_options(self) -> None:
         for extra, diagnostic in (
             (("-l",), "only supports ordinary attach"),
-            (("-k", "work"), "only supports ordinary attach"),
+            (("-k", "host.example:work"), "only supports ordinary attach"),
             (("--target", "work"), "only supports ordinary attach"),
             (("--target", "work", "--no-attach"), "only supports ordinary attach"),
             (("-L", "12222:22"), "uses OpenSSH config for forwards"),
             (("-R", "12222:22"), "uses OpenSSH config for forwards"),
         ):
             with self.subTest(extra=extra):
-                result = self.pty_ds(*ATTACH, *extra)
+                attach = ATTACH if extra[0] != "-k" else (*ATTACH[:2], *ATTACH[3:])
+                result = self.pty_ds(*attach, *extra)
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 1, output)
                 self.assertIn(diagnostic, output)
@@ -145,7 +146,7 @@ class NativeRemote(unittest.TestCase):
                 self.assertEqual(self.calls("ssh"), [])
 
     def test_native_remote_does_not_silently_switch_a_tmux_request(self) -> None:
-        result = self.ds("@host.example", "-c", "herdr-remote", "--mux", "tmux")
+        result = self.ds("host.example", "-c", "herdr-remote", "--mux", "tmux")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("--mux herdr", result.stderr)
         self.assertEqual(self.calls("herdr"), [])
@@ -164,7 +165,7 @@ class NativeRemote(unittest.TestCase):
         self,
     ) -> None:
         (self.config / "connect.conf").write_text("studio.example herdr-remote\n")
-        result = self.ds("-l", "@studio.example", DOTFILES_MUX="herdr")
+        result = self.ds("-l", "studio.example", DOTFILES_MUX="herdr")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("-c ssh", result.stderr)
         self.assertEqual(self.calls("herdr"), [])
@@ -174,7 +175,7 @@ class NativeRemote(unittest.TestCase):
         result = self.ds(
             "--mux",
             "herdr",
-            "@host.example",
+            "host.example",
             "-c",
             "et",
             "-L",
