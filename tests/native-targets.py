@@ -58,6 +58,119 @@ real_tmux "$@"
 """
         )
         shim.chmod(0o700)
+        self.stub("ssh", "exit 94 # Remote calls must install a test double first.")
+
+    def test_address_defaults_and_local_name(self):
+        """Bare ds is local, while a bare positional address is a remote host."""
+        self.ds("--no-attach")
+        self.ds(":local-name", "--no-attach")
+        self.assertEqual(self.sessions(), ["ds", "local-name"])
+        self.stub("ssh", 'printf "%s\\n" "$@"')
+        result = self.ds("fixture", "--no-attach")
+        args = result.stdout.splitlines()
+        self.assertEqual(args[:3], ["-t", "--", "fixture"])
+        self.assertIn(":ds", args[3])
+        self.assertEqual(self.sessions(), ["ds", "local-name"])
+
+    def test_address_splits_named_remote_and_user_ipv6(self):
+        self.stub("ssh", 'printf "%s\\n" "$@"')
+        for address, host in (
+            ("host.example:work", "host.example"),
+            ("dev@[2001:db8::1]:work", "dev@2001:db8::1"),
+        ):
+            with self.subTest(address=address):
+                args = self.ds(address, "--no-attach").stdout.splitlines()
+                self.assertEqual(args[:3], ["-t", "--", host])
+                self.assertIn(":work", args[3])
+
+    def test_remote_kill_does_not_default_to_ds(self):
+        for address in ("fixture", "fixture:"):
+            with self.subTest(address=address):
+                result = self.ds("-k", address, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("session name required for remote", result.stderr)
+
+    def test_remote_management_sends_a_local_address_only_when_named(self):
+        self.stub("ssh", 'printf "%s\\n" "$@"')
+        for args, operation in ((("-l", "fixture"), "-l"), (("-k", "fixture:work"), r"-k\ :work")):
+            with self.subTest(args=args):
+                argv = self.ds(*args).stdout.splitlines()
+                self.assertEqual(argv[:3], ["-t", "--", "fixture"])
+                self.assertIn(operation, argv[3])
+                self.assertNotIn("fixture", argv[3])
+
+    def test_invalid_address_cannot_reach_transport(self):
+        for address in ("@fixture", ":", "2001:db8::1", ":bad:name", "bad host"):
+            with self.subTest(address=address):
+                self.assertEqual(self.ds(address, check=False).returncode, 1)
+
+    def test_duplicate_address_cannot_reach_transport(self):
+        result = self.ds("fixture", ":local", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("only one address", result.stderr)
+
+    def test_conflicting_actions_fail_without_dispatch(self):
+        self.stub("ssh", 'printf "%s\\n" "$@"')
+        for args in (
+            ("init", "bash", "fixture", "--killall"),
+            ("--list", "--killall", "fixture"),
+            ("--share", "--unshare", ":work"),
+        ):
+            with self.subTest(args=args):
+                result = self.ds(*args, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("cannot combine", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_hook_names_can_be_named_as_hosts(self):
+        self.stub("ssh", 'printf "%s\\n" "$@"')
+        for host in ("init", "resurrect"):
+            with self.subTest(host=host):
+                args = self.ds("-l", host).stdout.splitlines()
+                self.assertEqual(args[:3], ["-t", "--", host])
+                args = self.ds(f"{host}:", "--no-attach").stdout.splitlines()
+                self.assertEqual(args[:3], ["-t", "--", host])
+                self.assertIn(":ds", args[3])
+
+    def test_pre_upgrade_upterm_watcher_can_still_expire_its_share(self):
+        """A watcher already in memory calls the current installed ds binary."""
+        plugin = pathlib.Path(self.env["DS_LIB_DIR"]) / "share-upterm.sh"
+        plugin.write_text(
+            "_share_load_config() { :; }\n_share_stop() { printf 'stopped %s\\n' \"$1\"; }\n"
+        )
+        args = ("--unshare", "work", "--share-via", "upterm")
+        token = "1" * 32
+        for expected, expiry in (("", ""), (token, "2" * 32), ("invalid", "invalid")):
+            with self.subTest(expected=expected, expiry=expiry):
+                result = self.ds(
+                    *args,
+                    check=False,
+                    DS_UPTERM_EXPECTED_TOKEN=expected,
+                    DS_UPTERM_TTL_EXPIRY_TOKEN=expiry,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+        result = self.ds(*args, DS_UPTERM_EXPECTED_TOKEN=token, DS_UPTERM_TTL_EXPIRY_TOKEN=token)
+        self.assertEqual(result.stdout, "stopped work\n")
+
+    def test_upterm_watcher_name_is_opaque_even_when_it_looks_like_an_option(self):
+        plugin = pathlib.Path(self.env["DS_LIB_DIR"]) / "share-upterm.sh"
+        plugin.write_text(
+            "_share_load_config() { :; }\n_share_stop() { printf 'stopped %s\\n' \"$1\"; }\n"
+        )
+        token = "1" * 32
+        for name in ("work space", "--killall"):
+            with self.subTest(name=name):
+                result = self.ds(
+                    "--unshare",
+                    name,
+                    "--share-via",
+                    "upterm",
+                    DS_UPTERM_EXPECTED_TOKEN=token,
+                    DS_UPTERM_TTL_EXPIRY_TOKEN=token,
+                    DOTFILES_MUX="herdr",
+                )
+                self.assertEqual(result.stdout, f"stopped {name}\n")
 
     def run_command(self, args, check=True, **env):
         result = subprocess.run(
@@ -94,7 +207,7 @@ real_tmux "$@"
 
     def test_list_includes_native_and_managed_under_c_locale(self):
         self.create("  résumé  ")
-        self.ds("made-by-ds", "--no-attach")
+        self.ds(":made-by-ds", "--no-attach")
         self.assertIn("  résumé  : 1 windows", self.ds("-l").stdout)
         self.assertIn("made-by-ds: 1 windows", self.ds("-l").stdout)
 
@@ -125,9 +238,19 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
         self.stub("ssh", 'cat > "$PROBE_HANDOFF"')
         self.stub("et", 'printf "%s\\n" "$@"')
         result = self.ds(
-            "-k", "--target", "@work space", "@fixture", "-c", "et", PROBE_HANDOFF=str(argv)
+            "-k", "--target", "@work space", "fixture", "-c", "et", PROBE_HANDOFF=str(argv)
         )
         self.assertEqual(argv.read_text().splitlines(), ["-k", "--target", "@work space"])
+        self.assertEqual(result.stdout.strip(), "fixture")
+
+    def test_remote_et_hands_off_an_explicitly_local_address(self):
+        plugins = pathlib.Path(self.env["DS_LIB_DIR"])
+        shutil.copyfile(DS.parents[1] / "lib/plugins/connect-et.sh", plugins / "connect-et.sh")
+        argv = pathlib.Path(self.tmp.name) / "handoff"
+        self.stub("ssh", 'cat > "$PROBE_HANDOFF"')
+        self.stub("et", 'printf "%s\\n" "$@"')
+        result = self.ds("fixture:work", "-c", "et", PROBE_HANDOFF=str(argv))
+        self.assertEqual(argv.read_text().splitlines(), [":work"])
         self.assertEqual(result.stdout.strip(), "fixture")
 
     def test_literal_kill_does_not_interpret_name_as_an_id(self):
@@ -188,7 +311,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
     def test_native_attach_does_not_install_options_or_hooks(self):
         target = self.create("native")
         self.tmux("set-option", "-g", "pane-border-format", "#H #P")
-        self.ds("native", "--no-attach")
+        self.ds(":native", "--no-attach")
         self.assertEqual(self.tmux("show-options", "-qv", "-t", target, "status-left").stdout, "")
         self.assertEqual(self.tmux("show-options", "-qv", "-t", target, "@ds_managed").stdout, "")
         self.assertNotIn("after-new-window", self.tmux("show-hooks", "-t", target).stdout)
@@ -199,7 +322,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
         (config / "profile-race.sh").write_text(
             '_profile_race() { tmux rename-window -t "$1:" profiled; }\n'
         )
-        self.ds("race", "--no-attach", PROBE_RACE="create")
+        self.ds(":race", "--no-attach", PROBE_RACE="create")
         self.assertEqual(
             self.tmux("list-windows", "-t", "race", "-F", "#{window_name}").stdout, "native\n"
         )
@@ -207,7 +330,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
 
     def test_kill_rejects_recycled_id_on_a_restarted_server(self):
         self.create("original")
-        result = self.ds("-k", "original", PROBE_RACE="restart", check=False)
+        result = self.ds("-k", ":original", PROBE_RACE="restart", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("killed original", result.stdout)
         self.assertEqual(self.sessions(), ["replacement"])
@@ -215,7 +338,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
     def test_killall_requires_a_session_local_marker(self):
         self.create("plain")
         self.create("legacy")
-        self.ds("managed", "--no-attach")
+        self.ds(":managed", "--no-attach")
         self.tmux("set-environment", "-t", "legacy", "DS_MANAGED", "1")
         self.tmux("set-option", "-g", "@ds_managed", "1")
         self.ds("--killall")
@@ -270,7 +393,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
         (config / "profile-legacy.sh").write_text(
             '_profile_legacy() { [ "$#" -eq 1 ] && printf "%s\\n" "$1"; }\n'
         )
-        self.assertEqual(self.ds("legacy", "--no-attach").stdout, "legacy\n")
+        self.assertEqual(self.ds(":legacy", "--no-attach").stdout, "legacy\n")
 
 
 if __name__ == "__main__":

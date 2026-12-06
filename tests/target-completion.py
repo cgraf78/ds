@@ -106,7 +106,12 @@ class CompletionTest(unittest.TestCase):
             config.mkdir(parents=True)
             (config / "profile.conf").write_text("dataprofile window echo\n")
             (config / "profile-scriptprofile.sh").touch()
-            (config / "connect.conf").write_text("hostsample ssh hostname.example\n")
+            (config / "connect.conf").write_text(
+                "hostsample ssh hostname.example\n"
+                "wildcard* ssh wildcard.example\n"
+                "tester@lab.example ssh\n"
+                "bad+host ssh\n"
+            )
             for name in ("tmux", "herdr", "ds"):
                 program = root / name
                 program.write_text("#!/usr/bin/env python3\n" + MOCK_PROGRAM)
@@ -161,20 +166,35 @@ class CompletionTest(unittest.TestCase):
             self.assertTrue(log.exists(), terminal.stdout)
             return [json.loads(line) for line in log.read_text().splitlines()]
 
-    def test_bare_uses_only_parser_safe_names(self) -> None:
+    def test_local_targets_use_colon_and_parser_safe_names(self) -> None:
         for shell in ("bash", "zsh"):
             with self.subTest(shell=shell):
                 self.assertEqual(
                     self.complete(
                         shell,
                         [
-                            "ds alpha\t",
-                            "ds ambiguous\t",
-                            "ds -k alpha\t",
-                            "ds -k ambiguous\t",
+                            "ds :alpha\t",
+                            "ds :ambiguous\t",
+                            "ds -k :alpha\t",
+                            "ds -k :ambiguous\t",
+                            "ds :ini\t",
                         ],
                     ),
-                    [["alpha-native"], ["ambiguous"], ["-k", "alpha-native"], ["-k", "ambiguous"]],
+                    [
+                        [":alpha-native"],
+                        [":ambiguous"],
+                        ["-k", ":alpha-native"],
+                        ["-k", ":ambiguous"],
+                        [":init"],
+                    ],
+                )
+
+    def test_colon_at_cursor_is_preserved(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(shell, ["ds -k :\t"], ["alpha-native"]),
+                    [["-k", ":alpha-native"]],
                 )
 
     def test_target_option_for_attach_and_kill(self) -> None:
@@ -198,12 +218,52 @@ class CompletionTest(unittest.TestCase):
                     ],
                 )
 
-    def test_preserves_profile_and_host_completion(self) -> None:
+    def test_kill_host_completion_leaves_room_for_the_required_session(self) -> None:
         for shell in ("bash", "zsh"):
             with self.subTest(shell=shell):
                 self.assertEqual(
-                    self.complete(shell, ["ds datapro\t", "ds scriptpro\t", "ds @hostsam\t"]),
-                    [["dataprofile"], ["scriptprofile"], ["@hostsample"]],
+                    self.complete(
+                        shell,
+                        [
+                            "ds -k hostsam\twork",
+                            "ds -k --target 'work space' hostsam\t-c ssh",
+                        ],
+                    ),
+                    [
+                        ["-k", "hostsample:work"],
+                        ["-k", "--target", "work space", "hostsample", "-c", "ssh"],
+                    ],
+                )
+
+    def test_profiles_require_colon_and_hosts_do_not(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds :datapro\t",
+                            "ds :scriptpro\t",
+                            "ds datapro\t",
+                            "ds hostsam\t",
+                            "ds @hostsam\t",
+                            "ds wildcard\t",
+                            "ds tester@lab\t",
+                            "ds -l hostsam\t",
+                            "ds --killall hostsam\t",
+                        ],
+                    ),
+                    [
+                        [":dataprofile"],
+                        [":scriptprofile"],
+                        ["datapro"],
+                        ["hostsample"],
+                        ["@hostsam"],
+                        ["wildcard"],
+                        ["tester@lab.example"],
+                        ["-l", "hostsample"],
+                        ["--killall", "hostsample"],
+                    ],
                 )
 
     def test_mux_completes_values_without_using_tmux_session_names_for_herdr(self) -> None:
@@ -216,9 +276,9 @@ class CompletionTest(unittest.TestCase):
                             "ds --mu\t",
                             "ds --mux her\t",
                             "ds --mux tm\t",
-                            "ds --mux herdr alpha\t",
-                            "ds --mux herdr datapro\t",
-                            "ds --mux herdr @hostsam\t",
+                            "ds --mux herdr :alpha\t",
+                            "ds --mux herdr :datapro\t",
+                            "ds --mux herdr hostsam\t",
                             "ds --mux tmux --target spac\t",
                         ],
                     ),
@@ -226,9 +286,9 @@ class CompletionTest(unittest.TestCase):
                         ["--mux"],
                         ["--mux", "herdr"],
                         ["--mux", "tmux"],
-                        ["--mux", "herdr", "alpha"],
-                        ["--mux", "herdr", "datapro"],
-                        ["--mux", "herdr", "@hostsample"],
+                        ["--mux", "herdr", ":alpha"],
+                        ["--mux", "herdr", ":datapro"],
+                        ["--mux", "herdr", "hostsample"],
                         ["--mux", "tmux", "--target", "space name"],
                     ],
                 )
@@ -242,28 +302,28 @@ class CompletionTest(unittest.TestCase):
                     self.complete(
                         shell,
                         [
-                            "ds --mux herdr red\t",
+                            "ds --mux herdr :red\t",
                             "ds --mux herdr --li\t",
-                            "ds --mux herdr -k red\t",
+                            "ds --mux herdr -k :red\t",
                             "ds --mux herdr --target work\t",
                             "ds --mux herdr --target -he\t",
-                            "ds --mux herdr stop\t",
-                            "ds --mux herdr @remote red\t",
+                            "ds --mux herdr :stop\t",
+                            "ds --mux herdr remote:red\t",
                             "export DOTFILES_MUX=herdr",
-                            "ds red\t",
-                            "ds --mux tmux alpha\t",
+                            "ds :red\t",
+                            "ds --mux tmux :alpha\t",
                         ],
                     ),
                     [
-                        ["--mux", "herdr", "redriver"],
+                        ["--mux", "herdr", ":redriver"],
                         ["--mux", "herdr", "--list"],
-                        ["--mux", "herdr", "-k", "redriver"],
+                        ["--mux", "herdr", "-k", ":redriver"],
                         ["--mux", "herdr", "--target", "work.v2"],
                         ["--mux", "herdr", "--target", "-helper"],
-                        ["--mux", "herdr", "stop"],
-                        ["--mux", "herdr", "@remote", "red"],
-                        ["redriver"],
-                        ["--mux", "tmux", "alpha-native"],
+                        ["--mux", "herdr", ":stop"],
+                        ["--mux", "herdr", "remote:red"],
+                        [":redriver"],
+                        ["--mux", "tmux", ":alpha-native"],
                     ],
                 )
 
@@ -274,42 +334,67 @@ class CompletionTest(unittest.TestCase):
                     self.complete(
                         shell,
                         [
-                            "ds @remote alpha\t",
-                            "ds @remote -k alpha\t",
-                            "ds '@remote' --target spac\t",
-                            "ds @remote --target spac\t",
-                            "ds @remote --tar\t",
+                            "ds remote:alpha\t",
+                            "ds remote -k :alpha\t",
+                            "ds 'remote' --target spac\t",
+                            "ds remote --target spac\t",
+                            "ds remote --tar\t",
+                            "ds remote: --tar\t",
+                            "ds remote:alpha --tar\t",
                         ],
                     ),
                     [
-                        ["@remote", "alpha"],
-                        ["@remote", "-k", "alpha"],
-                        ["@remote", "--target", "spac"],
-                        ["@remote", "--target", "spac"],
-                        ["@remote", "--target"],
+                        ["remote:alpha"],
+                        ["remote", "-k", ":alpha"],
+                        ["remote", "--target", "spac"],
+                        ["remote", "--target", "spac"],
+                        ["remote", "--target"],
+                        ["remote:", "--target"],
+                        ["remote:alpha", "--tar"],
                     ],
                 )
 
-    def test_only_real_hosts_disable_local_sessions(self) -> None:
+    def test_transport_options_and_literal_values_are_not_hosts(self) -> None:
         for shell in ("bash", "zsh"):
             with self.subTest(shell=shell):
                 self.assertEqual(
                     self.complete(
                         shell,
                         [
-                            "ds @ --target spac\t",
-                            "ds -c @value --target spac\t",
+                            "ds -c value --target spac\t",
                             "ds '--target' spac\t",
                             "ds --target @host\t",
-                            "ds --target --list @hostsam\t",
+                            "ds --target --list hostsam\t",
+                            "ds --target init hostsam\t",
                         ],
                     ),
                     [
-                        ["@", "--target", "space name"],
-                        ["-c", "@value", "--target", "space name"],
+                        ["-c", "value", "--target", "spac"],
                         ["--target", "space name"],
                         ["--target", "@host-shaped"],
-                        ["--target", "--list", "@hostsample"],
+                        ["--target", "--list", "hostsample"],
+                        ["--target", "init", "hostsample"],
+                    ],
+                )
+
+    def test_actions_do_not_suggest_incompatible_target_forms(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds -l :alpha\t",
+                            "ds --share hostsam\t",
+                            "ds :alpha-native hostsam\t",
+                            "ds --connect hostsam\t",
+                        ],
+                    ),
+                    [
+                        ["-l", ":alpha"],
+                        ["--share", "hostsam"],
+                        [":alpha-native", "hostsam"],
+                        ["--connect", "hostsam"],
                     ],
                 )
 
@@ -337,12 +422,13 @@ class CompletionTest(unittest.TestCase):
             with self.subTest(shell=shell):
                 self.assertEqual(
                     self.complete(
-                        shell, ["ds --share mana\t", "ds --unshare lega\t", "ds --share alpha\t"]
+                        shell,
+                        ["ds --share :mana\t", "ds --unshare :lega\t", "ds --share :alpha\t"],
                     ),
                     [
-                        ["--share", "managed-name"],
-                        ["--unshare", "legacy-name"],
-                        ["--share", "alpha"],
+                        ["--share", ":managed-name"],
+                        ["--unshare", ":legacy-name"],
+                        ["--share", ":alpha"],
                     ],
                 )
 
@@ -388,6 +474,95 @@ class CompletionTest(unittest.TestCase):
                         ["--target", "=leading-equals"],
                         ["--target", "~tilde"],
                         ["--target", "forest 🌲"],
+                    ],
+                )
+
+    def test_partial_kill_host_preserves_the_open_quote(self) -> None:
+        for shell in ("bash", "zsh"):
+            for quote in ("'", '"'):
+                with self.subTest(shell=shell, quote=quote):
+                    # Readline cannot insert the partial host without closing
+                    # the quote, so Bash leaves this word for manual entry.
+                    rest = "ple:work" if shell == "bash" else "work"
+                    self.assertEqual(
+                        self.complete(shell, [f"ds -k {quote}hostsam\t{rest}{quote}"]),
+                        [["-k", "hostsample:work"]],
+                    )
+
+    def test_completion_avoids_hosts_and_flags_the_parser_rejects(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "ds bad+\t",
+                            "ds -c ssh :alp\t",
+                            "ds -L 8000:8000 :alp\t",
+                            "ds --target alpha --shar\t",
+                            "ds :alpha --conn\t",
+                            "ds --list hostsam\t--kil\t",
+                        ],
+                    ),
+                    [
+                        ["bad+"],
+                        ["-c", "ssh", ":alp"],
+                        ["-L", "8000:8000", ":alp"],
+                        ["--target", "alpha", "--shar"],
+                        [":alpha", "--conn"],
+                        ["--list", "hostsample", "--kil"],
+                    ],
+                )
+
+    def test_editing_a_target_does_not_use_an_inventory_before_later_scope_flags(self) -> None:
+        def tab_before_suffix(prefix: str, suffix: str) -> str:
+            return prefix + suffix + "\x02" * len(suffix) + "\t"
+
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            tab_before_suffix("ds -k --target red", " otherhost"),
+                            tab_before_suffix("ds -k --target red", " --mux herdr"),
+                            tab_before_suffix("ds -k :red", " --mux herdr"),
+                            tab_before_suffix("ds --target red", " -k"),
+                        ],
+                        ["red-tmux"],
+                    ),
+                    [
+                        ["-k", "--target", "red", "otherhost"],
+                        ["-k", "--target", "red", "--mux", "herdr"],
+                        ["-k", ":red", "--mux", "herdr"],
+                        ["--target", "red-tmux", "-k"],
+                    ],
+                )
+
+    def test_hook_names_complete_with_an_unqualified_prefix(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(shell, ["ds ini\tbash", "ds resu\tbegin"]),
+                    [["init", "bash"], ["resurrect", "begin"]],
+                )
+
+    def test_dynamic_mux_does_not_guess_a_session_inventory(self) -> None:
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(
+                    self.complete(
+                        shell,
+                        [
+                            "export CHOSEN_MUX=herdr",
+                            'ds -k --mux "$CHOSEN_MUX" --target red\t',
+                            'ds -k --mux "$CHOSEN_MUX" :red\t',
+                        ],
+                        ["red-tmux"],
+                    ),
+                    [
+                        ["-k", "--mux", "herdr", "--target", "red"],
+                        ["-k", "--mux", "herdr", ":red"],
                     ],
                 )
 

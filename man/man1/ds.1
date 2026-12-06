@@ -4,29 +4,27 @@ ds \- create and attach to local or remote dev sessions
 .SH SYNOPSIS
 .B ds
 .RI [ "--mux tmux|herdr" ]
-.RI [ "session | --target name" ]
-.RI [ @host ]
+.RI [ "host[:session] | :session | [host] --target name" ]
 .br
 .B ds
 .B -l
-.RI [ @host ]
+.RI [ host ]
 .br
 .B ds
 .B -k
-.RI [ "session | --target name" ]
-.RI [ @host ]
+.RI [ "host:session | :session | [host] --target name" ]
 .br
 .B ds
 .B --killall
-.RI [ @host ]
+.RI [ host ]
 .br
 .B ds
 .B --share
-.RI [ session ]
+.RI [ :session ]
 .br
 .B ds
 .B --unshare
-.RI [ session ]
+.RI [ :session ]
 .br
 .B ds
 .B init
@@ -45,9 +43,21 @@ ds \- create and attach to local or remote dev sessions
 .SH DESCRIPTION
 .B ds
 creates development sessions locally or on remote hosts. tmux is the default.
+With no address, attach locally to the default session named
+.BR ds .
+Specify a remote host as
+.I host
+for its default session, or
+.I host:session
+for a named session. Use
+.I :session
+for a named session on the local machine. Quote bracketed IPv6 addresses,
+for example
+.BR "ds 'user@[2001:db8::1]:dev'" .
+.PP
 In tmux, a session name selects a profile. A suffix after the first dash is treated as an instance tag
-when the prefix matches a known profile. Bare names may contain only
-letters, digits, dash and underscore. Use
+when the prefix matches a known profile. Names in addresses may contain only
+letters, digits, dash and underscore and cannot start with a dash. Use
 .B --target
 to address an existing session by a literal name outside that grammar.
 Native sessions keep their own profile and status settings when attached.
@@ -86,7 +96,7 @@ Set
 .B DOTFILES_MUX=herdr
 on the initiating machine to prefer Herdr for local session commands outside
 tmux and for remote attaches such as
-.BR "ds @nas" .
+.BR "ds nas" .
 The host's configured transport is unchanged. Plain SSH auto-attach and
 unqualified remote management still use tmux. An explicit mux flag overrides
 the preference.
@@ -97,7 +107,8 @@ In Herdr, print the exact names of running native sessions, one per line.
 .TP
 .BR -k ", " --kill
 Stop the named session, or the current session when run inside a verified
-multiplexer pane without a name. In Herdr, this ends pane processes but
+multiplexer pane without a name. A remote stop always requires the session name.
+In Herdr, this ends pane processes but
 preserves the saved layout.
 .TP
 .B --killall
@@ -109,7 +120,8 @@ Attach to an existing session or, with
 kill it. Interpret
 .I name
 literally, without creating a session, applying a profile, or interpreting it
-as a tmux target expression. In Herdr the session must be running. Not a
+as a tmux target expression. A separate host can select a remote machine.
+In Herdr the session must be running. Not a
 sharing option.
 .TP
 .BI -c ", --connect " method
