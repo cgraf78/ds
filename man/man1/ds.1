@@ -80,8 +80,9 @@ Select the multiplexer explicitly. With
 the name selects a native Herdr TUI session, without applying a tmux profile.
 Without a session name, the session is named
 .BR ds .
-Install Herdr on the session host. Remote Herdr sessions support SSH, autossh, and ET
-and need a ds version that supports this option on both ends.
+Install Herdr on the session host. Remote Herdr sessions support SSH, autossh, ET,
+and connect plugins that declare Herdr support, and need a ds version that
+supports this option on both ends.
 The optional
 .B herdr-remote
 connection method instead runs the Herdr client locally and does not need remote ds.
@@ -98,7 +99,8 @@ on the initiating machine to prefer Herdr for local session commands outside
 tmux and for remote attaches such as
 .BR "ds nas" .
 The host's configured transport is unchanged. Plain SSH auto-attach and
-unqualified remote management still use tmux. An explicit mux flag overrides
+unqualified remote management still use tmux, as does a remote attach whose
+connect plugin does not declare Herdr support. An explicit mux flag overrides
 the preference.
 .TP
 .BR -l ", " --list
@@ -174,7 +176,13 @@ Data-only profile rows for single-command profiles.
 Host-to-connection-method rules. Files are additive and read in order.
 .TP
 .I connect-<method>.sh
-User connection method plugins.
+User connection method plugins. A plugin that runs the peer ds with its
+arguments unchanged, and with
+.B DOTFILES_MUX=tmux
+in that command's environment, declares remote Herdr support by defining
+.B _connect_<method>_supports
+to return success for
+.BR herdr .
 .TP
 .I share-<backend>.sh
 User share backend plugins.

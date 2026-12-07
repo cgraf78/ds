@@ -140,7 +140,10 @@ local session commands outside tmux and for remote attaches like `ds nas`
 or `ds nas:work`. The host's configured transport is unchanged. Use
 `--mux tmux` or `--mux herdr` to override. Plain SSH auto-attach and remote
 management without an explicit mux still use tmux. Remote Herdr supports
-SSH, autossh, and ET.
+SSH, autossh, ET, and any [connect plugin](#connect-methods) that declares
+Herdr support. With only the preference set, a host whose connect method
+does not declare it keeps attaching to tmux; an explicit `--mux herdr`
+fails instead.
 For a Herdr one-shot operation such as listing or stopping, an autossh host
 uses plain SSH so a dropped connection cannot replay the operation.
 When the host already selects ET, `ds myhost` uses it without `-c et`.
@@ -434,6 +437,28 @@ See `examples/connect.conf` for a template.
 `ssh` and `herdr-remote` are built-in. Other methods are `connect-<method>.sh` plugins in the
 configuration directory (or bundled in `lib/plugins/`), defining
 `_connect_<method>()`.
+
+`ds` calls `_connect_<method> HOST REMOTE_CMD SESSION ACTION ARGS
+ARG...`. `REMOTE_CMD` is a shell command that runs the peer `ds`, and the
+trailing words are that `ds` invocation's arguments, one per parameter
+(`ARGS` joins them with spaces for older plugins). A plugin that runs the
+peer `ds` with those arguments itself must also set `DOTFILES_MUX=tmux` in
+that `ds` command's environment, as `REMOTE_CMD` does. The arguments name
+Herdr explicitly when it is selected, and otherwise the peer's own
+preference must not turn a tmux request into Herdr. A plugin that delivers
+the arguments this way can carry remote Herdr sessions. It declares that
+with a capability function:
+
+```bash
+_connect_mymethod_supports() { [[ "$1" == herdr ]]; }
+```
+
+Without it, an explicit `--mux herdr` for that method fails before
+connecting, and the `DOTFILES_MUX=herdr` preference attaches to tmux.
+`ds` checks this by loading the plugin once more in a subshell, so keep its
+top-level code to definitions. The `autossh` and `et` names need no
+declaration, including a user plugin that replaces the bundled one, so a
+replacement must pass the arguments through as well.
 
 | Method | Description |
 |---|---|

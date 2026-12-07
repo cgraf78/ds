@@ -8310,8 +8310,127 @@ for herdr_one_shot in '-l' '-k server1:dev' '--target dev --no-attach'; do
 done
 
 _run_herdr_ds "$ds_cli" --mux herdr server1:dev -c unsupported
-_assert_exit "Herdr: an unsupported transport still fails closed" 1 "$herdr_rc"
-_assert_eq "Herdr: unsupported transport does not connect" '' "$(cat "$REMOTE_LOG")"
+_assert_exit "Herdr: an unknown transport still fails closed" 1 "$herdr_rc"
+_assert_contains "Herdr: an unknown transport is reported as unknown" \
+  "unknown connect method 'unsupported'" "$herdr_output"
+_assert_eq "Herdr: unknown transport does not connect" '' "$(cat "$REMOTE_LOG")"
+
+# Connect plugins opt in to remote Herdr with _connect_<method>_supports.
+# Each fixture records the action and the structured peer argv, bracketed so
+# element boundaries and a missing --mux are visible.
+for herdr_plugin in plainplug herdrplug otherplug; do
+  cat >"$CONF_DIR/connect-$herdr_plugin.sh" <<'EOF'
+_record_plugin_call() {
+  printf 'PLUGIN_ACTION=%s\nPLUGIN_ARGV=' "$4" >"$REMOTE_LOG"
+  shift 5
+  printf '[%s]' "$@" >>"$REMOTE_LOG"
+}
+EOF
+  # shellcheck disable=SC2016 # "$@" expands when ds calls the plugin.
+  printf '_connect_%s() { _record_plugin_call "$@"; }\n' "$herdr_plugin" \
+    >>"$CONF_DIR/connect-$herdr_plugin.sh"
+done
+cat >>"$CONF_DIR/connect-herdrplug.sh" <<'EOF'
+_connect_herdrplug_supports() { [[ "$1" == herdr ]]; }
+EOF
+cat >>"$CONF_DIR/connect-otherplug.sh" <<'EOF'
+_connect_otherplug_supports() { [[ "$1" == other ]]; }
+EOF
+
+_run_herdr_ds "$ds_cli" --mux herdr server1:dev -c plainplug
+_assert_exit "Herdr plugin: explicit Herdr over an undeclared plugin fails closed" 1 "$herdr_rc"
+_assert_contains "Herdr plugin: the refusal names the method" 'plainplug' "$herdr_output"
+_assert_eq "Herdr plugin: an undeclared plugin is never called" '' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds "$ds_cli" --mux herdr server1:dev -c otherplug
+_assert_exit "Herdr plugin: declaring another feature does not enable Herdr" 1 "$herdr_rc"
+_assert_eq "Herdr plugin: a plugin declaring another feature is not called" '' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" server1:dev -c plainplug
+_assert_exit "Herdr plugin: the preference keeps an undeclared plugin on tmux" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: the tmux fallback sends a plain local address" \
+  $'PLUGIN_ACTION=session\nPLUGIN_ARGV=[:dev]' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" server1:dev -c herdrplug
+_assert_exit "Herdr plugin: the preference selects Herdr over a declared plugin" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: a declared plugin receives the explicit peer mux" \
+  $'PLUGIN_ACTION=session\nPLUGIN_ARGV=[--mux][herdr][:dev]' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds "$ds_cli" --mux herdr server1 -c herdrplug
+_assert_exit "Herdr plugin: explicit Herdr over a declared plugin succeeds" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: the default session crosses a declared plugin" \
+  $'PLUGIN_ACTION=session\nPLUGIN_ARGV=[--mux][herdr][:ds]' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds "$ds_cli" --mux herdr -l server1 -c herdrplug
+_assert_exit "Herdr plugin: a one-shot list goes through a declared plugin" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: the list keeps the explicit peer mux" \
+  $'PLUGIN_ACTION=list\nPLUGIN_ARGV=[--mux][herdr][-l]' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" --mux tmux server1:dev -c herdrplug
+_assert_exit "Herdr plugin: explicit tmux still wins over a declared plugin" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: explicit tmux never sends a Herdr token through a plugin" \
+  $'PLUGIN_ACTION=session\nPLUGIN_ARGV=[:dev]' "$(cat "$REMOTE_LOG")"
+
+# The preference never reaches the nested-Herdr refusal for a host that
+# stays on tmux, so a Herdr pane can still reach an undeclared plugin host.
+_run_herdr_ds DOTFILES_MUX=herdr HERDR_ENV=1 HERDR_PANE_ID=p1 TERM_PROGRAM=herdr \
+  "$ds_cli" server1:dev -c plainplug
+_assert_exit "Herdr plugin: the preference falls back to tmux from a Herdr pane" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: the Herdr-pane fallback sends a plain local address" \
+  $'PLUGIN_ACTION=session\nPLUGIN_ARGV=[:dev]' "$(cat "$REMOTE_LOG")"
+
+printf '%s\n' 'pluginhost plainplug' >"$CONF_DIR/connect-herdr-plugin.conf"
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" pluginhost:dev
+_assert_exit "Herdr plugin: the fallback follows the host's configured method" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: a configured undeclared method stays on tmux" \
+  $'PLUGIN_ACTION=session\nPLUGIN_ARGV=[:dev]' "$(cat "$REMOTE_LOG")"
+rm -f "$CONF_DIR/connect-herdr-plugin.conf"
+
+# A declaration counts even when the plugin's last top-level command fails.
+cp "$CONF_DIR/connect-herdrplug.sh" "$CONF_DIR/connect-tailfalse.sh"
+cat >>"$CONF_DIR/connect-tailfalse.sh" <<'EOF'
+_connect_tailfalse() { _record_plugin_call "$@"; }
+_connect_tailfalse_supports() { [[ "$1" == herdr ]]; }
+false
+EOF
+_run_herdr_ds "$ds_cli" --mux herdr server1:dev -c tailfalse
+_assert_exit "Herdr plugin: a failing last top-level command keeps the declaration" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: the declared plugin with a failing tail is called" \
+  $'PLUGIN_ACTION=session\nPLUGIN_ARGV=[--mux][herdr][:dev]' "$(cat "$REMOTE_LOG")"
+
+# The capability probe must not disturb the real load. A load guard still
+# sees a fresh shell, so top-level declarations (local to whichever ds
+# function sources the plugin) exist when the plugin connects.
+cat >"$CONF_DIR/connect-stateplug.sh" <<'EOF'
+[[ -n ${STATEPLUG_LOADED:-} ]] && return 0
+STATEPLUG_LOADED=1
+declare -A STATEPLUG_MAP=([state]=loaded)
+_connect_stateplug() { printf 'STATE=%s\n' "${STATEPLUG_MAP[state]:-UNSET}" >"$REMOTE_LOG"; }
+_connect_stateplug_supports() { [[ "$1" == herdr ]]; }
+EOF
+_run_herdr_ds "$ds_cli" --mux herdr server1:dev -c stateplug
+_assert_exit "Herdr plugin: probing a guarded plugin still connects" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: probing leaves a guarded plugin's declarations intact" \
+  'STATE=loaded' "$(cat "$REMOTE_LOG")"
+
+# Top-level code runs in ds's own shell once, so readonly is not redefined.
+cat >"$CONF_DIR/connect-roplug.sh" <<'EOF'
+readonly ROPLUG_RO=1
+_connect_roplug() { printf 'RO=%s\n' "$ROPLUG_RO" >"$REMOTE_LOG"; }
+_connect_roplug_supports() { [[ "$1" == herdr ]]; }
+EOF
+_run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" server1:dev -c roplug
+_assert_exit "Herdr plugin: probing a plugin with readonly state still connects" 0 "$herdr_rc"
+_assert_not_contains "Herdr plugin: probing does not rerun top-level code in ds" \
+  'readonly' "$herdr_output"
+
+# A broken plugin reports its own error rather than a capability refusal.
+printf '_connect_brokenplug() {\n' >"$CONF_DIR/connect-brokenplug.sh"
+_run_herdr_ds "$ds_cli" --mux herdr server1:dev -c brokenplug
+_assert_exit "Herdr plugin: a broken plugin fails closed" 1 "$herdr_rc"
+_assert_contains "Herdr plugin: a broken plugin's own error stays visible" \
+  'connect-brokenplug.sh' "$herdr_output"
+rm -f "$CONF_DIR"/connect-{plainplug,herdrplug,otherplug,tailfalse,stateplug,roplug,brokenplug}.sh
 rm -f "$CONF_DIR/connect-herdr-test.conf"
 rm -f "$MOCK_BIN/herdr"
 
