@@ -1127,8 +1127,11 @@ _resolve_mux() {
   if [[ -n "$HOST" ]]; then
     # A remote attach follows the caller's preference, not the mux hosting
     # their terminal. Keep one-shot remote operations on their legacy path.
+    # A preference is not a request for a particular host: when the host's
+    # connect method cannot carry Herdr, keep the tmux attach it always had.
+    # Deciding here, before the Herdr checks, also keeps it out of their way.
     if [[ "$ACTION" == session && "$DS_NO_ATTACH" != 1 && -z "$DS_SHARE_VIA" &&
-      ${DOTFILES_MUX:-} == herdr ]]; then
+      ${DOTFILES_MUX:-} == herdr ]] && _host_carries_herdr; then
       MUX=herdr
     fi
   elif _prefer_herdr; then
@@ -2250,6 +2253,43 @@ _remote_herdr() {
   _exec_herdr herdr --remote "$HOST" --session "${SESSION:-ds}"
 }
 
+# Return 0 when connect method $1 delivers `--mux herdr` to the peer ds.
+# ssh, herdr-remote, and the autossh and et names (bundled, or a user file
+# that replaces them) do. Any other plugin may drop or rewrite the peer
+# argv, so it opts in by defining `_connect_<method>_supports`, which returns
+# 0 for the feature `herdr`. The probe loads the plugin in a subshell: the
+# connection step loads it for real, and a second load in this shell could
+# rerun top-level side effects or defeat a load guard. Its stderr stays
+# visible so a broken plugin reports its own error. The answer is cached per
+# method because both _resolve_mux and _remote ask. A missing plugin is left
+# to the connection step, which reports it.
+_DS_HERDR_PROBE_METHOD=""
+_DS_HERDR_PROBE_RESULT=1
+_connect_carries_herdr() {
+  local method="$1" plugin
+  case "$method" in
+    ssh | autossh | et | herdr-remote | -) return 0 ;;
+  esac
+  plugin=$(_find_plugin "connect-${method}.sh") || return 0
+  if [[ "$_DS_HERDR_PROBE_METHOD" != "$method" ]]; then
+    _DS_HERDR_PROBE_RESULT=0
+    (
+      # shellcheck source=/dev/null
+      . "$plugin"
+      declare -F "_connect_${method}_supports" >/dev/null &&
+        "_connect_${method}_supports" herdr
+    ) </dev/null >/dev/null || _DS_HERDR_PROBE_RESULT=1
+    _DS_HERDR_PROBE_METHOD="$method"
+  fi
+  return "$_DS_HERDR_PROBE_RESULT"
+}
+
+# Return 0 when the connect method selected for $HOST carries remote Herdr.
+_host_carries_herdr() {
+  lookup_host "$HOST" || true
+  _connect_carries_herdr "${CONNECT_OVERRIDE:-$CONNECT}"
+}
+
 _remote() {
   lookup_host "$HOST"
   [[ -n "$CONNECT_OVERRIDE" ]] && CONNECT="$CONNECT_OVERRIDE"
@@ -2257,14 +2297,13 @@ _remote() {
     _remote_herdr
     return
   fi
+  # Only an explicit --mux herdr can reach here with a method that cannot
+  # carry it; the preference already kept such hosts on tmux.
+  if [[ "$MUX" == herdr ]] && ! _connect_carries_herdr "$CONNECT"; then
+    printf 'ds: connect method %s does not support remote Herdr; use ssh, autossh, et, or a plugin that supports herdr\n' "$CONNECT" >&2
+    exit 1
+  fi
   if [[ "$MUX" == herdr ]]; then
-    case "$CONNECT" in
-      ssh | autossh | et | -) ;;
-      *)
-        printf 'ds: remote Herdr supports ssh, autossh, and et (selected: %s)\n' "$CONNECT" >&2
-        exit 1
-        ;;
-    esac
     # autossh may replay a command after losing the connection. Keep it for
     # interactive attachment, but execute one-shot operations just once.
     if [[ "$CONNECT" == autossh && ("$ACTION" != session || "$DS_NO_ATTACH" == 1) ]]; then

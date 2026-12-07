@@ -18,7 +18,11 @@ Single-file CLI (`bin/ds`) plus plugins. Plugin discovery
   Rows in `profile*.conf` (`<name> <window> <command...>`) become
   profiles; a same-name `.sh` wins.
 - **Connect methods** (`connect-<method>.sh`): `_connect_<method>()`.
-  Built-in: `ssh`, `herdr-remote`. Bundled: `autossh`, `et`.
+  Built-in: `ssh`, `herdr-remote`. Bundled: `autossh`, `et`. Other
+  plugins carry remote Herdr only if `_connect_<method>_supports herdr`
+  succeeds (`_connect_carries_herdr`, probed in a subshell). Otherwise
+  an explicit `--mux herdr` fails in `_remote`, and `_resolve_mux` keeps
+  the `DOTFILES_MUX` preference on tmux for that host.
 - **Share backends** (`share-<backend>.sh`): `_share_start`,
   `_share_stop`, `_share_info`, `_share_running`,
   `_share_current_session`, `_share_load_config`. Bundled: `upterm`.
