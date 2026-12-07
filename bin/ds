@@ -22,12 +22,12 @@
 # Auto-attach: set DS_SSH_AUTO_ATTACH before eval "$(ds init <bash|zsh>)"
 #              DS_SSH_AUTO_ATTACH=ds      → auto-attach to default "ds" session
 #              DS_SSH_AUTO_ATTACH=dev     → auto-attach to "dev" session
-#              NO_TMUX=1                  → skip for one login
+#              NO_MUX=1 (or NO_TMUX=1)    → skip for one login
 #              (also requires a real terminal: a login with no controlling tty,
 #               e.g. a tunnel/command session, is skipped even when interactive;
 #               so is one with a complete input line already queued, such as an
 #               ET --command or Enter pressed during a slow login — best-effort,
-#               so set NO_TMUX=1 in the session environment for a guarantee.
+#               so set NO_MUX=1 in the session environment for a guarantee.
 #               Such logins, and shells inside tmux, also leave a pending ET
 #               connect handoff alone; one older than five minutes is dropped.)
 
@@ -385,6 +385,14 @@ _emit_handoff_file_contract() {
 # Print the `ds init` probe for shell $1 that succeeds when a complete input
 # line is already queued on stdin. Both forms are builtins that consume
 # nothing; the zsh one keeps zselect's result out of `reply`.
+# Print the `ds init` test that a login has not opted out of entering a
+# multiplexer. NO_MUX is the preferred name; NO_TMUX stays accepted because
+# ssh_config SetEnv, sshd AcceptEnv, and launch wrappers already send it.
+_init_opt_out_test() {
+  # shellcheck disable=SC2016 # Emitted shell code expands at login.
+  printf '%s' '-z "${NO_MUX:-}" && -z "${NO_TMUX:-}"'
+}
+
 _init_queued_probe() {
   case "$1" in
     bash) printf '%s' 'builtin read -t 0 2>/dev/null' ;;
@@ -396,8 +404,9 @@ _init_queued_probe() {
 # tmux. The connect handoff and auto-attach share that rule.
 _emit_init_opt_out_comment() {
   cat <<'INIT_EOF'
-# Logins that must not enter tmux: NO_TMUX=1 in the environment, or a
-# complete input line already queued on the terminal. ET --command types its
+# Logins that must not enter a multiplexer: NO_MUX=1 (or the older name
+# NO_TMUX=1) in the environment, or a complete input line already queued on
+# the terminal. ET --command types its
 # command into the pty (and recent ET sets SSH_TTY), so exec'ing ds would feed
 # that line to tmux as keystrokes. The builtin probe consumes nothing and, in
 # canonical mode, ignores a partial line; Enter, Ctrl-D, or a pasted line
@@ -405,8 +414,8 @@ _emit_init_opt_out_comment() {
 # The probe is best-effort: ET starts the shell first and its client sends the
 # command one network round trip later, so it wins only when shell startup
 # outlasts that RTT; when it loses, the command is typed into tmux. For a
-# guarantee, set NO_TMUX=1 in the command session's environment (ET: an
-# ssh_config Host alias for those sessions with `SetEnv NO_TMUX=1`, applied
+# guarantee, set NO_MUX=1 in the command session's environment (ET: an
+# ssh_config Host alias for those sessions with `SetEnv NO_MUX=1`, applied
 # before the shell starts; plain ssh also needs sshd AcceptEnv).
 INIT_EOF
   case "$1" in
@@ -1934,8 +1943,8 @@ INIT_EOF
 fi
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
-      printf 'if [[ $- == *i* && -z "${TMUX:-}" && "${HERDR_ENV:-}" != 1 && -z "${NO_TMUX:-}" && -f "$_ds_f" ]] && ! %s; then\n' \
-        "$(_init_queued_probe "$shell")"
+      printf 'if [[ $- == *i* && -z "${TMUX:-}" && "${HERDR_ENV:-}" != 1 && %s && -f "$_ds_f" ]] && ! %s; then\n' \
+        "$(_init_opt_out_test)" "$(_init_queued_probe "$shell")"
       cat <<'INIT_EOF'
     _ds_args=()
     while IFS= read -r _ds_arg; do
@@ -1952,9 +1961,11 @@ unset _ds_f _ds_arg _ds_args
 # real terminal (SSH_TTY) and a login that may enter tmux (see above).
 # DS_SSH_AUTO_ATTACH=ds      → attach to default "ds" session
 # DS_SSH_AUTO_ATTACH=dev     → attach to "dev" session
-# NO_TMUX=1                  → skip auto-attach for this login
-if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && $- == *i* && -n "$SSH_CONNECTION" && -z "$NO_TMUX" && -n "${SSH_TTY:-}" ]] && command -v tmux &>/dev/null; then
+# NO_MUX=1 (or NO_TMUX=1)    → skip auto-attach for this login
 INIT_EOF
+      # shellcheck disable=SC2016 # Emitted shell code expands at login.
+      printf 'if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && $- == *i* && -n "$SSH_CONNECTION" && %s && -n "${SSH_TTY:-}" ]] && command -v tmux &>/dev/null; then\n' \
+        "$(_init_opt_out_test)"
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
       echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \":\$DS_SSH_AUTO_ATTACH\""
       cat <<'INIT_EOF'
@@ -2130,8 +2141,8 @@ INIT_EOF
 fi
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
-      printf 'if [[ -o interactive && -z "${TMUX:-}" && "${HERDR_ENV:-}" != 1 && -z "${NO_TMUX:-}" && -f "$_ds_f" ]] && ! %s; then\n' \
-        "$(_init_queued_probe "$shell")"
+      printf 'if [[ -o interactive && -z "${TMUX:-}" && "${HERDR_ENV:-}" != 1 && %s && -f "$_ds_f" ]] && ! %s; then\n' \
+        "$(_init_opt_out_test)" "$(_init_queued_probe "$shell")"
       cat <<'INIT_EOF'
     _ds_args=()
     while IFS= read -r _ds_arg; do
@@ -2148,9 +2159,11 @@ unset _ds_f _ds_arg _ds_args _ds_ready
 # real terminal (SSH_TTY) and a login that may enter tmux (see above).
 # DS_SSH_AUTO_ATTACH=ds      → attach to default "ds" session
 # DS_SSH_AUTO_ATTACH=dev     → attach to "dev" session
-# NO_TMUX=1                  → skip auto-attach for this login
-if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && -o interactive && -n "$SSH_CONNECTION" && -z "$NO_TMUX" && -n "${SSH_TTY:-}" ]] && command -v tmux >/dev/null 2>&1; then
+# NO_MUX=1 (or NO_TMUX=1)    → skip auto-attach for this login
 INIT_EOF
+      # shellcheck disable=SC2016 # Emitted shell code expands at login.
+      printf 'if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && -o interactive && -n "$SSH_CONNECTION" && %s && -n "${SSH_TTY:-}" ]] && command -v tmux >/dev/null 2>&1; then\n' \
+        "$(_init_opt_out_test)"
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
       echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \":\$DS_SSH_AUTO_ATTACH\""
       cat <<'INIT_EOF'
