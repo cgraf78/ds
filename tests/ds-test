@@ -7336,7 +7336,7 @@ os.utime(sys.argv[1], (t, t))' "$1" "$2"
 
 # Check the connect handoff of shell $1 (bash or zsh, at path $3) with init
 # file $2. An idle interactive login takes the handoff, without needing SSH
-# variables. A login with a command queued or NO_TMUX=1, a shell inside tmux,
+# variables. A login with a command queued or NO_MUX=1 or NO_TMUX=1, a shell inside tmux,
 # and a non-interactive shell leave attach-next for the next login; one older
 # than the TTL is dropped. Each case seeds its own attach-next.
 _assert_handoff_gate() {
@@ -8455,6 +8455,8 @@ _assert_contains "ssh remote: resolves ds through PATH" 'command\ -v\ ds' "$remo
 _assert_contains "ssh remote: runs resolved ds" 'exec\ \"\$remote_ds\"' "$remote_log"
 _assert_contains "ssh remote: passes session name" 'dev' "$remote_log"
 _assert_contains "ssh remote: defaults to bash login shell" "DS_SHELL_NAME=bash bash -lc" "$remote_log"
+_assert_contains "ssh remote: bash login shell gets both opt-out names" \
+  "NO_MUX=1 NO_TMUX=1 DS_SHELL_NAME=bash bash -lc" "$remote_log"
 
 # The generated payload must honor a non-default install directory and fail
 # clearly when the remote login PATH does not contain ds.
@@ -8954,6 +8956,8 @@ _assert_contains "ssh navigation: preserves SSH argument boundaries" \
   $'SSH_ARG=-L\nSSH_ARG=3011:localhost:3012\nSSH_ARG=-R\nSSH_ARG=4011:localhost:4012\nSSH_ARG=--\nSSH_ARG=server1\nSSH_ARG=if command -v zsh' "$remote_log"
 _assert_contains "ssh navigation: preserves remote auto-attach opt-out" \
   'NO_TMUX=1 DS_SHELL_NAME=zsh' "$remote_log"
+_assert_contains "ssh navigation: sends both opt-out names to the peer" \
+  'NO_MUX=1 NO_TMUX=1 DS_SHELL_NAME=zsh' "$remote_log"
 _assert_contains "ssh navigation: preserves spaced session payload" \
   'dev\\\ work\\\*' "$remote_log"
 

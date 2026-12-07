@@ -382,9 +382,6 @@ _emit_handoff_file_contract() {
   printf '_ds_f=%s\n' "$(_shell_literal "$DS_STATE_DIR/attach-next")"
 }
 
-# Print the `ds init` probe for shell $1 that succeeds when a complete input
-# line is already queued on stdin. Both forms are builtins that consume
-# nothing; the zsh one keeps zselect's result out of `reply`.
 # Print the `ds init` test that a login has not opted out of entering a
 # multiplexer. NO_MUX is the preferred name; NO_TMUX stays accepted because
 # ssh_config SetEnv, sshd AcceptEnv, and launch wrappers already send it.
@@ -393,6 +390,9 @@ _init_opt_out_test() {
   printf '%s' '-z "${NO_MUX:-}" && -z "${NO_TMUX:-}"'
 }
 
+# Print the `ds init` probe for shell $1 that succeeds when a complete input
+# line is already queued on stdin. Both forms are builtins that consume
+# nothing; the zsh one keeps zselect's result out of `reply`.
 _init_queued_probe() {
   case "$1" in
     bash) printf '%s' 'builtin read -t 0 2>/dev/null' ;;
@@ -401,15 +401,15 @@ _init_queued_probe() {
 }
 
 # Print the `ds init` comment, for shell $1, on which logins must not enter
-# tmux. The connect handoff and auto-attach share that rule.
+# a multiplexer. The connect handoff and auto-attach share that rule.
 _emit_init_opt_out_comment() {
   cat <<'INIT_EOF'
 # Logins that must not enter a multiplexer: NO_MUX=1 (or the older name
 # NO_TMUX=1) in the environment, or a complete input line already queued on
-# the terminal. ET --command types its
-# command into the pty (and recent ET sets SSH_TTY), so exec'ing ds would feed
-# that line to tmux as keystrokes. The builtin probe consumes nothing and, in
-# canonical mode, ignores a partial line; Enter, Ctrl-D, or a pasted line
+# the terminal. ET --command types its command into the pty (and recent ET
+# sets SSH_TTY), so exec'ing ds would feed that line to tmux as keystrokes.
+# The builtin probe consumes nothing and, in canonical mode, ignores a
+# partial line; Enter, Ctrl-D, or a pasted line
 # during a slow login also counts, as does stdin at EOF (not a terminal).
 # The probe is best-effort: ET starts the shell first and its client sends the
 # command one network round trip later, so it wins only when shell startup
@@ -2368,10 +2368,14 @@ _remote() {
   shell="$(_shell_name)"
   remote_ds_cmd="$(_remote_ds_command "${args[@]}")"
   printf -v remote_ds_q '%q' "$remote_ds_cmd"
+  # Set both opt-out names for the peer's login shell: older peers and
+  # existing login-file guards know only NO_TMUX, newer guards may test
+  # NO_MUX alone.
+  local opt_out='NO_MUX=1 NO_TMUX=1'
   if [[ "$shell" == "bash" ]]; then
-    remote_cmd="NO_TMUX=1 DS_SHELL_NAME=bash bash -lc $remote_ds_q"
+    remote_cmd="$opt_out DS_SHELL_NAME=bash bash -lc $remote_ds_q"
   else
-    remote_cmd="if command -v $shell >/dev/null 2>&1; then NO_TMUX=1 DS_SHELL_NAME=$shell $shell -lc $remote_ds_q; else NO_TMUX=1 DS_SHELL_NAME=bash bash -lc $remote_ds_q; fi"
+    remote_cmd="if command -v $shell >/dev/null 2>&1; then $opt_out DS_SHELL_NAME=$shell $shell -lc $remote_ds_q; else $opt_out DS_SHELL_NAME=bash bash -lc $remote_ds_q; fi"
   fi
 
   # Build ssh -L / -R args. ssh needs the 3-part form `port:host:port`
