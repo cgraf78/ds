@@ -44,6 +44,11 @@ ds \- create and attach to local or remote dev sessions
 .B ds
 .B agent-link
 .RB < status | path | repair-login | "tmux-hooks --apply" >
+.br
+.B ds
+.B agent-link tmux-hooks --print
+.RB [ --ds
+.IR path ]
 .SH DESCRIPTION
 .B ds
 creates development sessions locally or on remote hosts. tmux is the default.
@@ -263,6 +268,29 @@ run-shell 'if command -v ds >/dev/null 2>&1; then ds agent-link tmux-hooks --app
 .PP
 Run it without
 .BR -b .
+.PP
+.B agent-link tmux-hooks --print
+.RB [ --ds
+.IR path ]
+prints the same hooks as tmux configuration lines of the form
+.BR "set-hook -g " \fIhook\fP " \(dqrun-shell -b '...'\(dq" ,
+for a configuration that embeds them instead of running
+.B --apply
+at every load.
+.I path
+defaults to this ds; it must be absolute or start with a literal
+.B ~/
+(expanded by the hook's shell) and contain only letters, digits, and
+.BR "._/+-" .
+The hooks run
+.B agent-link tmux-attached
+.BI x hook_client
+.BI x client_name
+and
+.B agent-link tmux-detached
+.BI x hook_client ;
+that argument vector is a stable interface, since static configurations embed it.
+.PP
 A client older than the last mover never moves the link. When the client whose
 agent the link points at detaches, the link falls back to the newest remaining
 client whose agent answers; a local agent that still answers is kept.

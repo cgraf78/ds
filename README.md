@@ -333,7 +333,17 @@ own socket) to tmux and Herdr.
 
   Run it without `-b`, so the client that starts the server is seen. It sets
   `client-attached[150]`, `client-session-changed[150]`, and
-  `client-detached[150]`; a reload replaces them. A client older than the one
+  `client-detached[150]`; a reload replaces them.
+
+  To skip that run-shell at every config load, embed the hooks as static
+  lines instead. `ds agent-link tmux-hooks --print [--ds PATH]` prints the
+  same hooks `--apply` installs as `set-hook -g HOOK "run-shell -b '...'"`
+  lines. `PATH` defaults to this `ds`; it must be absolute or start with a
+  literal `~/` (expanded by the hook's shell, so one line works for every
+  home directory) and use only `A-Z a-z 0-9 . _ / + -`. The hooks call
+  `ds agent-link tmux-attached x<hook_client> x<client_name>` and
+  `ds agent-link tmux-detached x<hook_client>`; that argv is a stable
+  interface, since static configs embed it. A client older than the one
   that last moved the link (for example one switching sessions) never moves it.
   When the client whose agent the link points at detaches, the link falls
   back to the newest remaining client whose agent answers (a local agent that
