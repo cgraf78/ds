@@ -661,7 +661,9 @@ _agent_link_break_lock() {
     return 1
   fi
   { IFS= read -r current <"$lock/holder"; } 2>/dev/null || current=""
-  if [[ "$current" == "$seen" ]]; then
+  # Re-check staleness too: an empty record can also be a lock another caller
+  # created a moment ago and has not written its record into yet.
+  if [[ "$current" == "$seen" ]] && _agent_link_lock_stale "$lock" "$current"; then
     rm -f -- "$lock/holder" 2>/dev/null
     rmdir -- "$lock" 2>/dev/null && rc=0
   fi

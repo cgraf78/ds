@@ -358,7 +358,9 @@ own socket) to tmux and Herdr.
   alone.
 
 `ds agent-link status` shows the link, its target, and whether the agent
-answers. Set `DS_AGENT_LINK` to another absolute path (for example per host
+answers. An attach waits for the agent check (one round trip to the client's
+agent, two seconds at most when an agent hangs), and can wait a few seconds
+more while a hook holds the agent-link lock to check a hanging agent. Set `DS_AGENT_LINK` to another absolute path (for example per host
 when several hosts share one home directory), or to `off` to disable all of
 this. The tmux hooks read `DS_AGENT_LINK` from the tmux server's environment
 (`tmux set-environment -g DS_AGENT_LINK ...`).
