@@ -467,7 +467,10 @@ _agent_link_path() {
     /*) DS_AGENT_LINK_PATH="$value" ;;
     *) return 1 ;;
   esac
-  [[ "$DS_AGENT_LINK_PATH" != */ ]]
+  [[ "$DS_AGENT_LINK_PATH" != */ ]] || return 1
+  if [[ "$DS_AGENT_LINK_PATH" != "${HOME%/}/.ssh/auth_sock" && -z "${_DS_AGENT_LINK_STATE_KEY:-}" ]]; then
+    _DS_AGENT_LINK_STATE_KEY=$(printf '%s' "$DS_AGENT_LINK_PATH" | cksum | awk '{ print $1 }')
+  fi
 }
 
 # A usable candidate: an absolute path to a socket the user owns, in a
@@ -566,14 +569,13 @@ _agent_link_reaches_link() {
   return 0
 }
 
-# State for the default link lives in agent-link.*; an overridden link (for
-# example one per host on a shared home directory) gets its own files.
+# State for the default link lives in agent-link.*; another link path (for
+# example one per host on a shared home directory) gets its own files, keyed
+# by the resolved path so shells and tmux hooks agree whatever they set.
 _agent_link_state_file() {
   local key=""
-  if [[ -n "${DS_AGENT_LINK-}" && "$DS_AGENT_LINK" != off && "$DS_AGENT_LINK" != 0 ]]; then
-    if [[ -z "${_DS_AGENT_LINK_STATE_KEY:-}" ]]; then
-      _DS_AGENT_LINK_STATE_KEY=$(printf '%s' "$DS_AGENT_LINK" | cksum | awk '{ print $1 }')
-    fi
+  [[ -n "${DS_AGENT_LINK_PATH:-}" ]] || _agent_link_path || true
+  if [[ -n "${DS_AGENT_LINK_PATH:-}" && "$DS_AGENT_LINK_PATH" != "${HOME%/}/.ssh/auth_sock" ]]; then
     key=".$_DS_AGENT_LINK_STATE_KEY"
   fi
   printf '%s/agent-link%s.%s\n' "$DS_STATE_DIR" "$key" "$1"
@@ -694,7 +696,7 @@ _agent_link_swap() {
   fi
   # Clients resolve the link through this directory: anyone else who could
   # write to it could swap the link after ds checked the target.
-  [[ -O "$dir" && -z "$(find "$dir" -prune \( -perm -0020 -o -perm -0002 \) 2>/dev/null)" ]] || return 1
+  [[ -O "$dir" && -z "$(find -H "$dir" -prune \( -perm -0020 -o -perm -0002 \) 2>/dev/null)" ]] || return 1
   tmp="$DS_AGENT_LINK_PATH.tmp.$(_agent_link_host).$$"
   rm -f -- "$tmp" 2>/dev/null
   if ! ln -s -- "$sock" "$tmp" 2>/dev/null || ! mv -f -- "$tmp" "$DS_AGENT_LINK_PATH" 2>/dev/null; then
@@ -817,6 +819,26 @@ _agent_link_pending_take() {
   printf '%s\n' "$found"
 }
 
+# The SSH_AUTH_SOCK in the environment of process $1 (a tmux client),
+# read from /proc on Linux or from ps on BSD and macOS. This is the client's
+# own agent; the session environment is shared and other hooks rewrite it.
+_agent_link_process_sock() {
+  local pid="$1" entry
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  if [[ -r "/proc/$pid/environ" ]]; then
+    while IFS= read -r -d '' entry; do
+      [[ "$entry" == SSH_AUTH_SOCK=* ]] || continue
+      printf '%s\n' "${entry#SSH_AUTH_SOCK=}"
+      return 0
+    done <"/proc/$pid/environ"
+    return 1
+  fi
+  [[ -d /proc/self ]] && return 1
+  entry=$(ps -E -ww -o command= -p "$pid" 2>/dev/null) || return 1
+  [[ "$entry" =~ (^|[[:space:]])SSH_AUTH_SOCK=([^[:space:]]+) ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[2]}"
+}
+
 # The client PID $1 and up to five ancestors: ds may start the client from a
 # subshell, so the ds process is not always the direct parent.
 _agent_link_lineage() {
@@ -895,7 +917,7 @@ _agent_link_newer_mover() {
 # Hook: a client attached to or switched sessions on this tmux server.
 _agent_link_tmux_attached() {
   local client="${1#x}" fallback="${2#x}" info server created session_id tty_name client_pid
-  local sock="" origin=forwarded taken env key
+  local sock="" origin=forwarded taken key session_env
   [[ -n "$client" ]] || client="$fallback"
   [[ -n "$client" ]] || return 0
   _agent_link_path || return 0
@@ -904,17 +926,23 @@ _agent_link_tmux_attached() {
   IFS=$'\t' read -r server created session_id tty_name client_pid <<<"$info"
   [[ -n "$server" && "$created" =~ ^[0-9]+$ && -n "$session_id" ]] || return 0
   key="$server"$'\t'"$client"
+  session_env=$(tmux show-environment -t "$session_id" SSH_AUTH_SOCK 2>/dev/null) || session_env=""
   _ensure_state_dir
   # Both hooks fire for one attach: skip the lock and probe when this client
   # cannot be the newest mover, then decide again under the lock.
   if _agent_link_newer_mover "$created" "$key" && _agent_link_lock; then
     if _agent_link_newer_mover "$created" "$key"; then
+      # The client's real agent: from ds's pending row (ds hands the client
+      # only the link), else the client's own environment, else the session
+      # environment tmux just copied from it.
       if [[ "$client_pid" =~ ^[0-9]+$ ]] &&
         taken=$(_agent_link_pending_take "$tty_name" "$(_agent_link_lineage "$client_pid")"); then
         IFS=$'\t' read -r sock origin <<<"$taken"
+      elif sock=$(_agent_link_process_sock "$client_pid") && [[ -n "$sock" ]]; then
+        origin=forwarded
       else
-        env=$(tmux show-environment -t "$session_id" SSH_AUTH_SOCK 2>/dev/null) || env=""
-        [[ "$env" == SSH_AUTH_SOCK=* ]] && sock="${env#SSH_AUTH_SOCK=}"
+        sock=""
+        [[ "$session_env" == SSH_AUTH_SOCK=* ]] && sock="${session_env#SSH_AUTH_SOCK=}"
         origin=forwarded
       fi
       if [[ -n "$sock" ]] && ! _agent_link_reaches_link "$sock"; then
