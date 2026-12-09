@@ -306,6 +306,69 @@ old is discarded. A request left behind (for example after pressing Enter while
 the ET login was still starting) can still be taken by another interactive login
 outside tmux within those minutes, but not after.
 
+## SSH Agent Link
+
+A tmux or Herdr session outlives the connection that started it, and each pane
+keeps the `SSH_AUTH_SOCK` it was created with. A forwarded agent socket stops
+working when its connection ends; a remote terminal server can even keep the
+socket listening while every request hangs, so `ssh` and `git` stall instead of
+failing. `ds` keeps one stable symlink, `~/.ssh/auth_sock` by default, aimed at
+the agent of the newest attached client, and hands the link (not the client's
+own socket) to tmux and Herdr.
+
+- **Attaching moves the link.** Before `ds` starts or attaches a local tmux or
+  Herdr client, including auto-attach after an `ssh` or `et` login and the peer
+  `ds` behind `ds host:session`, it points the link at that client's agent and
+  exports the link for everything it starts. For tmux it also sets the link in
+  the server's global environment and in every session. A Herdr server that
+  `ds` starts records the link as its agent and follows later moves.
+
+- **Plain tmux attaches** (`tmux attach`, `ssh -t host tmux attach`, terminals
+  in editors) follow too once tmux runs the hook installer from its
+  configuration:
+
+  ```tmux
+  run-shell 'if command -v ds >/dev/null 2>&1; then ds agent-link tmux-hooks --apply >/dev/null 2>&1; fi'
+  ```
+
+  Run it without `-b`, so the client that starts the server is seen. It sets
+  `client-attached[150]`, `client-session-changed[150]`, and
+  `client-detached[150]`; a reload replaces them. A client older than the one
+  that last moved the link (for example one switching sessions) never moves it.
+  When the newest client detaches and its agent no longer answers, the link
+  falls back to the newest remaining client whose agent does.
+
+- **Logins only repair.** With `ds init`, an interactive login on a terminal
+  outside a multiplexer (not opted out with `NO_MUX=1`/`NO_TMUX=1`) repairs the
+  link in the background only when its target no longer answers. A login that
+  never attaches, a command session (`ssh host cmd`, scp, rsync, an `et
+  --command` session with `NO_MUX`), and a non-interactive shell never move it.
+
+- **Panes.** In an interactive shell inside tmux, Herdr, screen, or Zellij,
+  `ds init` switches to the link when the inherited socket is missing or gone.
+  A live agent chosen on purpose (`ssh-agent zsh`, or the agent Herdr registers
+  for `herdr --remote`) is kept. No process is started.
+
+- **Checks.** A candidate must be a socket the user owns, in a directory the
+  user owns, and answer `ssh-add -l` with keys within two seconds. The path is
+  used as given, so a user-managed agent symlink keeps working. A forwarded
+  agent never displaces a local agent that still answers, even one with no
+  keys loaded yet. Anything at the link path that is not a symlink is left
+  alone.
+
+`ds agent-link status` shows the link, its target, and whether the agent
+answers. Set `DS_AGENT_LINK` to another absolute path (for example per host
+when several hosts share one home directory), or to `off` to disable all of
+this. The tmux hooks read `DS_AGENT_LINK` from the tmux server's environment
+(`tmux set-environment -g DS_AGENT_LINK ...`).
+
+Limits: a client that disappears without detaching keeps the link until the
+next attach or login repair. A Herdr server started outside `ds` keeps Herdr's
+own agent handling; start Herdr sessions with `ds --mux herdr`. A process that
+captured a direct socket before this (an older pane, an SSH ControlMaster) keeps
+it until it restarts. An already running Herdr server adopts the link after a
+restart, or after pointing its session's `herdr.sock.agent` at the link once.
+
 ## Tmux Resurrect Integration
 
 `ds` can preserve managed-session identity inside a tmux-resurrect snapshot.
@@ -595,7 +658,9 @@ disable auto-expiry.
 Runtime state lives under `$XDG_STATE_HOME/ds/` when `XDG_STATE_HOME` is an
 absolute path, falling back to `~/.local/state/ds/`. Set `DS_STATE_DIR` to
 override the complete state directory. State directories use mode `0700`, and
-handoff files use mode `0600`.
+handoff files use mode `0600`. The agent link keeps its origin, last mover,
+attached-client, and pending-attach records there as `agent-link.*` files
+(mode `0600`).
 
 ## License
 
