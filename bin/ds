@@ -474,7 +474,8 @@ _agent_link_path() {
 # directory the user owns.
 _agent_link_candidate_ok() {
   local sock="$1" dir
-  [[ "$sock" == /* && "$sock" != *$'\n'* && -S "$sock" && -O "$sock" ]] || return 1
+  # State rows are tab-separated lines, so neither may appear in a path.
+  [[ "$sock" == /* && "$sock" != *[$'\t\n']* && -S "$sock" && -O "$sock" ]] || return 1
   dir="${sock%/*}"
   [[ -n "$dir" ]] || dir=/
   [[ -O "$dir" ]]
@@ -565,8 +566,17 @@ _agent_link_reaches_link() {
   return 0
 }
 
+# State for the default link lives in agent-link.*; an overridden link (for
+# example one per host on a shared home directory) gets its own files.
 _agent_link_state_file() {
-  printf '%s/agent-link.%s\n' "$DS_STATE_DIR" "$1"
+  local key=""
+  if [[ -n "${DS_AGENT_LINK-}" && "$DS_AGENT_LINK" != off && "$DS_AGENT_LINK" != 0 ]]; then
+    if [[ -z "${_DS_AGENT_LINK_STATE_KEY:-}" ]]; then
+      _DS_AGENT_LINK_STATE_KEY=$(printf '%s' "$DS_AGENT_LINK" | cksum | awk '{ print $1 }')
+    fi
+    key=".$_DS_AGENT_LINK_STATE_KEY"
+  fi
+  printf '%s/agent-link%s.%s\n' "$DS_STATE_DIR" "$key" "$1"
 }
 
 # Origin recorded for the current target; anything unknown is "forwarded".
@@ -596,39 +606,25 @@ _agent_link_host() {
   printf '%s\n' "${HOSTNAME:-$(uname -n 2>/dev/null || echo host)}"
 }
 
-# Take the agent-link lock: a short bounded wait, and recovery from a holder
-# that was killed (same host and its PID is gone, or the lock is old). Before
-# removing a stale lock, re-read its holder: a lock another caller has just
-# taken must never be removed on the strength of an older holder's record.
+# Take the agent-link lock: a bounded wait (a holder may be probing an agent
+# for up to two seconds), and recovery from a holder that was killed (same
+# host and its PID is gone, or the lock is old). Breaking a stale lock is
+# serialized by a second lock and re-checks the holder under it, so a lock
+# another caller has just taken is never removed.
 _agent_link_lock() {
-  local lock holder attempt=0 seen current host pid stamp now
+  local lock holder attempt=0 seen
   lock=$(_agent_link_state_file lock)
   holder="$lock/holder"
-  while ((attempt < 20)); do
+  while ((attempt < 50)); do
     if _mkdir_lock -m 700 -- "$lock" 2>/dev/null; then
-      if printf '%s\t%s\t%s\n' "$(_agent_link_host)" "$$" "$(_epoch_seconds)" >"$holder" 2>/dev/null; then
+      if { printf '%s\t%s\t%s\n' "$(_agent_link_host)" "$$" "$(_epoch_seconds)" >"$holder"; } 2>/dev/null; then
         return 0
       fi
       continue
     fi
     seen=""
-    IFS= read -r seen <"$holder" 2>/dev/null || seen=""
-    if [[ -n "$seen" ]]; then
-      IFS=$'\t' read -r host pid stamp <<<"$seen"
-      now=$(_epoch_seconds)
-      if { [[ "$host" == "$(_agent_link_host)" && "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; } ||
-        { [[ "$stamp" =~ ^[0-9]+$ ]] && ((now - stamp > _DS_AGENT_LINK_LOCK_STALE_SECONDS)); }; then
-        current=""
-        IFS= read -r current <"$holder" 2>/dev/null || current=""
-        if [[ "$current" == "$seen" ]]; then
-          rm -f -- "$holder" 2>/dev/null
-          rmdir -- "$lock" 2>/dev/null
-          continue
-        fi
-      fi
-    elif [[ -d "$lock" && -n "$(find "$lock" -prune -mmin +1 2>/dev/null)" ]]; then
-      # A holder that died between mkdir and writing its record.
-      rmdir -- "$lock" 2>/dev/null
+    { IFS= read -r seen <"$holder"; } 2>/dev/null || seen=""
+    if _agent_link_lock_stale "$lock" "$seen" && _agent_link_break_lock "$lock" "$seen"; then
       continue
     fi
     attempt=$((attempt + 1))
@@ -637,9 +633,48 @@ _agent_link_lock() {
   return 1
 }
 
+# Whether lock $1 with holder record $2 belongs to nobody: its holder died,
+# or it is older than the stale limit, or it never got a record and is over a
+# minute old.
+_agent_link_lock_stale() {
+  local lock="$1" seen="$2" host pid stamp now
+  if [[ -z "$seen" ]]; then
+    [[ -d "$lock" && -n "$(find "$lock" -prune -mmin +1 2>/dev/null)" ]]
+    return
+  fi
+  IFS=$'\t' read -r host pid stamp <<<"$seen"
+  now=$(_epoch_seconds)
+  { [[ "$host" == "$(_agent_link_host)" && "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; } ||
+    { [[ "$stamp" =~ ^[0-9]+$ ]] && ((now - stamp > _DS_AGENT_LINK_LOCK_STALE_SECONDS)); }
+}
+
+# Remove stale lock $1 only if its holder record is still $2, under a breaker
+# lock so two callers cannot both break it (or break a fresh one).
+_agent_link_break_lock() {
+  local lock="$1" seen="$2" breaker current="" rc=1
+  breaker="$lock.break"
+  if ! _mkdir_lock -m 700 -- "$breaker" 2>/dev/null; then
+    # A breaker killed mid-break would block recovery forever.
+    [[ -n "$(find "$breaker" -prune -mmin +1 2>/dev/null)" ]] && rmdir -- "$breaker" 2>/dev/null
+    return 1
+  fi
+  { IFS= read -r current <"$lock/holder"; } 2>/dev/null || current=""
+  if [[ "$current" == "$seen" ]]; then
+    rm -f -- "$lock/holder" 2>/dev/null
+    rmdir -- "$lock" 2>/dev/null && rc=0
+  fi
+  rmdir -- "$breaker" 2>/dev/null
+  return "$rc"
+}
+
+# Release the lock only while this process still holds it: one taken over
+# as stale belongs to its new holder.
 _agent_link_unlock() {
-  local lock
+  local lock current="" host pid
   lock=$(_agent_link_state_file lock)
+  { IFS= read -r current <"$lock/holder"; } 2>/dev/null || return 0
+  IFS=$'\t' read -r host pid _ <<<"$current"
+  [[ "$host" == "$(_agent_link_host)" && "$pid" == "$$" ]] || return 0
   rm -f -- "$lock/holder" 2>/dev/null
   rmdir -- "$lock" 2>/dev/null
   return 0
@@ -657,6 +692,9 @@ _agent_link_swap() {
   if [[ ! -d "$dir" ]]; then
     (umask 077 && mkdir -p -- "$dir") 2>/dev/null || return 1
   fi
+  # Clients resolve the link through this directory: anyone else who could
+  # write to it could swap the link after ds checked the target.
+  [[ -O "$dir" && -z "$(find "$dir" -prune \( -perm -0020 -o -perm -0002 \) 2>/dev/null)" ]] || return 1
   tmp="$DS_AGENT_LINK_PATH.tmp.$(_agent_link_host).$$"
   rm -f -- "$tmp" 2>/dev/null
   if ! ln -s -- "$sock" "$tmp" 2>/dev/null || ! mv -f -- "$tmp" "$DS_AGENT_LINK_PATH" 2>/dev/null; then
@@ -670,33 +708,44 @@ _agent_link_swap() {
 # replace a live target, except a live local agent with a forwarded one;
 # mode "repair" (a login) only replaces a target that no longer answers.
 _agent_link_move() {
-  local sock="$1" origin="$2" mode="$3" current="" current_origin rc=1
+  local sock="$1" origin="$2" mode="$3" current rc=1
   _agent_link_path || return 1
   [[ -n "$sock" ]] || return 1
   _agent_link_reaches_link "$sock" && return 0
   _agent_link_candidate_ok "$sock" || return 1
   current=$(_agent_link_target) || current=""
-  if [[ -n "$current" && -e "$current" && "$sock" -ef "$current" ]]; then
-    # Same agent: only a local attach may upgrade a recorded origin.
-    if [[ "$origin" == local && "$(_agent_link_recorded_origin "$current")" != local ]]; then
-      _ensure_state_dir
-      _agent_link_write_state "$(_agent_link_state_file origin)" "$current"$'\t'local$'\n' || true
-    fi
+  if [[ -n "$current" && -e "$current" && "$sock" -ef "$current" &&
+    ! ("$origin" == local && "$(_agent_link_recorded_origin "$current")" != local) ]]; then
     return 0
   fi
   _ensure_state_dir
   _agent_link_lock || return 1
+  _agent_link_move_locked "$sock" "$origin" "$mode" && rc=0
+  _agent_link_unlock
+  return "$rc"
+}
+
+# _agent_link_move's decision, for a caller that already holds the lock.
+_agent_link_move_locked() {
+  local sock="$1" origin="$2" mode="$3" current current_origin
+  _agent_link_reaches_link "$sock" && return 0
+  _agent_link_candidate_ok "$sock" || return 1
   current=$(_agent_link_target) || current=""
   current_origin=$(_agent_link_recorded_origin "$current")
+  if [[ -n "$current" && -e "$current" && "$sock" -ef "$current" ]]; then
+    # Same agent: only a local attach may upgrade a recorded origin.
+    if [[ "$origin" == local && "$current_origin" != local ]]; then
+      _agent_link_write_state "$(_agent_link_state_file origin)" "$current"$'\t'local$'\n' || true
+    fi
+    return 0
+  fi
   if [[ -n "$current" ]] && {
     [[ "$mode" == repair ]] || [[ "$origin" == forwarded && "$current_origin" == local ]]
   } && _agent_link_live "$current" "$current_origin"; then
-    rc=0
-  elif _agent_link_live "$sock" forwarded; then
-    _agent_link_swap "$sock" "$origin" && rc=0
+    return 0
   fi
-  _agent_link_unlock
-  return "$rc"
+  _agent_link_live "$sock" forwarded || return 1
+  _agent_link_swap "$sock" "$origin"
 }
 
 # Whether the link points at a socket a new pane can use right now.
@@ -713,7 +762,8 @@ _agent_link_prepare_attach() {
   if [[ -n "$sock" ]] && ! _agent_link_reaches_link "$sock"; then
     origin=$(_agent_link_origin "$sock")
     _agent_link_move "$sock" "$origin" update || true
-    if [[ "$mux" == tmux ]] && tty_name=$(tty 2>/dev/null) && [[ "$tty_name" == /* ]]; then
+    if [[ "$mux" == tmux ]] && _agent_link_candidate_ok "$sock" &&
+      tty_name=$(tty 2>/dev/null) && [[ "$tty_name" == /* ]]; then
       _agent_link_pending_add "$tty_name" "$sock" "$origin"
     fi
   fi
@@ -796,12 +846,14 @@ _agent_link_parent_pid() {
 # session, so new panes and run-shell jobs use it.
 _agent_link_tmux_publish() {
   local id
+  local -a args
   _agent_link_usable || return 0
-  tmux set-environment -g SSH_AUTH_SOCK "$DS_AGENT_LINK_PATH" 2>/dev/null || return 0
+  args=(set-environment -g SSH_AUTH_SOCK "$DS_AGENT_LINK_PATH")
   while IFS= read -r id; do
     [[ -n "$id" ]] || continue
-    tmux set-environment -t "$id" SSH_AUTH_SOCK "$DS_AGENT_LINK_PATH" 2>/dev/null || true
+    args+=(";" set-environment -t "$id" SSH_AUTH_SOCK "$DS_AGENT_LINK_PATH")
   done < <(tmux list-sessions -F '#{session_id}' 2>/dev/null)
+  tmux "${args[@]}" 2>/dev/null || true
 }
 
 # Rewrite the per-client rows: keep rows for other tmux servers and for
@@ -829,10 +881,21 @@ _agent_link_clients_rewrite_attached() {
   _agent_link_write_state "$file" "$rows$add" || true
 }
 
+# Whether (created $1, key $2) sorts after the recorded last mover: newer
+# creation time, or the same second and a greater server and client key. A
+# total order keeps two same-second clients from taking turns.
+_agent_link_newer_mover() {
+  local created="$1" key="$2" m_created m_key
+  { IFS=$'\t' read -r m_created m_key <"$(_agent_link_state_file mover)"; } 2>/dev/null || return 0
+  [[ "$m_created" =~ ^[0-9]+$ ]] || return 0
+  ((created > m_created)) && return 0
+  ((created == m_created)) && [[ "$key" > "$m_key" ]]
+}
+
 # Hook: a client attached to or switched sessions on this tmux server.
 _agent_link_tmux_attached() {
   local client="${1#x}" fallback="${2#x}" info server created session_id tty_name client_pid
-  local sock="" origin=forwarded taken mover_file m_created m_name newer=0 env
+  local sock="" origin=forwarded taken env key
   [[ -n "$client" ]] || client="$fallback"
   [[ -n "$client" ]] || return 0
   _agent_link_path || return 0
@@ -840,35 +903,27 @@ _agent_link_tmux_attached() {
     '#{socket_path}	#{client_created}	#{session_id}	#{client_tty}	#{client_pid}' 2>/dev/null) || return 0
   IFS=$'\t' read -r server created session_id tty_name client_pid <<<"$info"
   [[ -n "$server" && "$created" =~ ^[0-9]+$ && -n "$session_id" ]] || return 0
+  key="$server"$'\t'"$client"
   _ensure_state_dir
-  mover_file=$(_agent_link_state_file mover)
-  if ! IFS=$'\t' read -r m_created m_name <"$mover_file" 2>/dev/null ||
-    [[ ! "$m_created" =~ ^[0-9]+$ ]] || ((created > m_created)) ||
-    { ((created == m_created)) && [[ "$server"$'\t'"$client" != "$m_name" ]]; }; then
-    newer=1
-  fi
-  if ((newer)); then
-    if [[ "$client_pid" =~ ^[0-9]+$ ]] &&
-      taken=$(_agent_link_lock && {
-        _agent_link_pending_take "$tty_name" "$(_agent_link_lineage "$client_pid")"
-        rc=$?
-        _agent_link_unlock
-        exit "$rc"
-      }); then
-      IFS=$'\t' read -r sock origin <<<"$taken"
-    else
-      env=$(tmux show-environment -t "$session_id" SSH_AUTH_SOCK 2>/dev/null) || env=""
-      [[ "$env" == SSH_AUTH_SOCK=* ]] && sock="${env#SSH_AUTH_SOCK=}"
-      origin=forwarded
-    fi
-    if [[ -n "$sock" ]] && ! _agent_link_reaches_link "$sock"; then
-      _agent_link_move "$sock" "$origin" update || true
-      if _agent_link_lock; then
-        _agent_link_clients_rewrite "$server" "$server"$'\t'"$client"$'\t'"$created"$'\t'"$sock"$'\t'"$origin"$'\n'
-        _agent_link_unlock
+  # Both hooks fire for one attach: skip the lock and probe when this client
+  # cannot be the newest mover, then decide again under the lock.
+  if _agent_link_newer_mover "$created" "$key" && _agent_link_lock; then
+    if _agent_link_newer_mover "$created" "$key"; then
+      if [[ "$client_pid" =~ ^[0-9]+$ ]] &&
+        taken=$(_agent_link_pending_take "$tty_name" "$(_agent_link_lineage "$client_pid")"); then
+        IFS=$'\t' read -r sock origin <<<"$taken"
+      else
+        env=$(tmux show-environment -t "$session_id" SSH_AUTH_SOCK 2>/dev/null) || env=""
+        [[ "$env" == SSH_AUTH_SOCK=* ]] && sock="${env#SSH_AUTH_SOCK=}"
+        origin=forwarded
       fi
+      if [[ -n "$sock" ]] && ! _agent_link_reaches_link "$sock"; then
+        _agent_link_move_locked "$sock" "$origin" update || true
+        _agent_link_clients_rewrite "$server" "$key"$'\t'"$created"$'\t'"$sock"$'\t'"$origin"$'\n'
+      fi
+      _agent_link_write_state "$(_agent_link_state_file mover)" "$created"$'\t'"$key"$'\n' || true
     fi
-    _agent_link_write_state "$mover_file" "$created"$'\t'"$server"$'\t'"$client"$'\n' || true
+    _agent_link_unlock
   fi
   _agent_link_tmux_publish
 }
@@ -903,8 +958,13 @@ _agent_link_tmux_detached() {
       fi
     done <"$file"
   fi
-  # Keep the link when a client still attached owns it, or when nothing says
+  # Keep the link when a client still attached owns it, when it is a local
+  # agent that still answers (it outlives its client), or when nothing says
   # whose it is and it still answers.
+  if [[ -n "$current" && "$(_agent_link_recorded_origin "$current")" == local ]] &&
+    _agent_link_live "$current" local; then
+    owned=1
+  fi
   if ((owned_by_gone && ! owned)) || { ((! owned)) && {
     [[ -z "$current" ]] || ! _agent_link_live "$current" "$(_agent_link_recorded_origin "$current")"
   }; }; then
@@ -921,9 +981,13 @@ _agent_link_tmux_detached() {
 _agent_link_tmux_hooks() {
   local self cmd index="$_DS_AGENT_LINK_HOOK_INDEX" attached detached
   self="$_DS_SELF"
-  [[ "$self" == /* && "$self" != *[\'\"\\$\`]* && "$self" != *[[:space:]]* ]] || return 0
-  attached="if [ -x $self ]; then $self agent-link tmux-attached x#{q:hook_client} x#{q:client_name} >/dev/null 2>&1; fi"
-  detached="if [ -x $self ]; then $self agent-link tmux-detached x#{q:hook_client} >/dev/null 2>&1; fi"
+  # The path is spliced into tmux and shell command strings: allow only
+  # characters that need no quoting in either.
+  [[ "$self" =~ ^/[A-Za-z0-9._/+-]+$ ]] || return 0
+  # A nonzero run-shell status shows the pane's output in view mode, so the
+  # hook always succeeds (an older ds, or one that cannot resolve its state).
+  attached="if [ -x $self ]; then $self agent-link tmux-attached x#{q:hook_client} x#{q:client_name} >/dev/null 2>&1; fi; true"
+  detached="if [ -x $self ]; then $self agent-link tmux-detached x#{q:hook_client} >/dev/null 2>&1; fi; true"
   cmd="run-shell -b '$attached'"
   tmux set-hook -g "client-attached[$index]" "$cmd" 2>/dev/null || return 0
   tmux set-hook -g "client-session-changed[$index]" "$cmd" 2>/dev/null || true
@@ -2494,7 +2558,8 @@ INIT_EOF
 
 # Print the `ds init` agent-link block for shell $1 (see _agent_link_path for
 # the link and DS_AGENT_LINK). Inside a multiplexer, a shell whose agent
-# socket is missing or gone uses the link; no process is started. Outside
+# socket is missing or gone, or is the link's own target (a pane created
+# before the tmux hook ran), uses the link; no process is started. Outside
 # one, a real login (a terminal, not opted out) asks ds in the background to
 # repair a link whose agent no longer answers. A login never replaces a
 # working link: only a new attach does.
@@ -2521,7 +2586,7 @@ INIT_EOF
   cat <<'INIT_EOF'
     if [[ -n "${TMUX:-}" || "${HERDR_ENV:-}" == 1 || -n "${HERDR_PANE_ID:-}" || -n "${STY:-}" || -n "${ZELLIJ:-}" ]]; then
         if [[ -L "$_ds_l" && -O "$_ds_l" && -S "$_ds_l" ]] &&
-            [[ -z "${SSH_AUTH_SOCK:-}" || ! -S "$SSH_AUTH_SOCK" ]]; then
+            [[ -z "${SSH_AUTH_SOCK:-}" || ! -S "$SSH_AUTH_SOCK" || "$SSH_AUTH_SOCK" -ef "$_ds_l" ]]; then
             export SSH_AUTH_SOCK="$_ds_l"
         fi
 INIT_EOF
@@ -2529,7 +2594,7 @@ INIT_EOF
   printf '    elif [[ -n "${SSH_AUTH_SOCK:-}" && -t 0 && %s && ! "$SSH_AUTH_SOCK" -ef "$_ds_l" ]]; then\n' \
     "$(_init_opt_out_test)"
   cat <<'INIT_EOF'
-        ( nohup command ds agent-link repair-login >/dev/null 2>&1 </dev/null & )
+        ( command nohup ds agent-link repair-login >/dev/null 2>&1 </dev/null & )
     fi
 fi
 unset _ds_l

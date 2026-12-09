@@ -263,9 +263,9 @@ run-shell 'if command -v ds >/dev/null 2>&1; then ds agent-link tmux-hooks --app
 .PP
 Run it without
 .BR -b .
-A client older than the last mover never moves the link. When the newest client
-detaches and its agent no longer answers, the link falls back to the newest
-remaining client whose agent does.
+A client older than the last mover never moves the link. When the client whose
+agent the link points at detaches, the link falls back to the newest remaining
+client whose agent answers; a local agent that still answers is kept.
 .PP
 With
 .BR "ds init" ,

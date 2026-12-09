@@ -335,8 +335,9 @@ own socket) to tmux and Herdr.
   `client-attached[150]`, `client-session-changed[150]`, and
   `client-detached[150]`; a reload replaces them. A client older than the one
   that last moved the link (for example one switching sessions) never moves it.
-  When the newest client detaches and its agent no longer answers, the link
-  falls back to the newest remaining client whose agent does.
+  When the client whose agent the link points at detaches, the link falls
+  back to the newest remaining client whose agent answers (a local agent that
+  still answers is kept).
 
 - **Logins only repair.** With `ds init`, an interactive login on a terminal
   outside a multiplexer (not opted out with `NO_MUX=1`/`NO_TMUX=1`) repairs the

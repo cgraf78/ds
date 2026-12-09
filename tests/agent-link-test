@@ -38,7 +38,9 @@ STATE="$HOME/.local/state/ds"
 AGENT_PIDS=()
 OTHER_PIDS=()
 
-_cleanup() {
+# Stop this suite's agents and tmux server, then run the helpers' cleanup,
+# which owns the suite temporary root.
+_agent_link_cleanup() {
   local pid
   for pid in "${AGENT_PIDS[@]}" "${OTHER_PIDS[@]}"; do
     kill "$pid" 2>/dev/null || true
@@ -47,21 +49,25 @@ _cleanup() {
     tmux -L "$TMUX_SOCK" kill-server >/dev/null 2>&1 || true
   fi
   rm -rf "$SOCKS"
+  _cleanup
 }
-trap _cleanup EXIT
+trap '_agent_link_cleanup || exit "$?"' EXIT
+trap '_agent_link_cleanup || :; exit 129' HUP
+trap '_agent_link_cleanup || :; exit 130' INT
+trap '_agent_link_cleanup || :; exit 143' TERM
 
 ssh-keygen -q -t ed25519 -N '' -C ds-agent-link-test -f "$ROOT/key" >/dev/null
 
-# Start an agent at $1 holding the test key (unless $2 is "empty").
+# Start an agent at $1 holding the test key (unless $2 is "empty"). Sets
+# AGENT_PID; call it directly, never in $(...), so cleanup sees every PID.
 _agent() {
-  local sock="$1" out pid
+  local sock="$1" out
   out=$(ssh-agent -a "$sock" -s) || return 1
-  pid=$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p' <<<"$out")
-  AGENT_PIDS+=("$pid")
+  AGENT_PID=$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p' <<<"$out")
+  AGENT_PIDS+=("$AGENT_PID")
   if [[ "${2:-}" != empty ]]; then
     SSH_AUTH_SOCK="$sock" ssh-add -q "$ROOT/key" 2>/dev/null
   fi
-  printf '%s\n' "$pid"
 }
 
 # Pass when the command succeeds (keeps `A && pass || fail` out of the tests).
@@ -88,10 +94,12 @@ A2="$SOCKS/a2"
 A3="$SOCKS/a3"
 EMPTY="$SOCKS/empty"
 HANG="$SOCKS/hang"
-P1=$(_agent "$A1")
-P2=$(_agent "$A2")
-_agent "$A3" >/dev/null
-_agent "$EMPTY" empty >/dev/null
+_agent "$A1"
+P1=$AGENT_PID
+_agent "$A2"
+P2=$AGENT_PID
+_agent "$A3"
+_agent "$EMPTY" empty
 
 HAVE_HANG=0
 if command -v python3 >/dev/null 2>&1; then
@@ -186,6 +194,9 @@ printf '%s\t%s\n' "/elsewhere" local >"$STATE/agent-link.origin"
 move "$A2" forwarded update
 _assert_eq "an origin recorded for another target counts as forwarded" "$A2" "$(_target)"
 printf '%s\t%s\n' "$A2" local >"$STATE/agent-link.origin"
+rm -f "$STATE/agent-link.origin"
+move "$EMPTY" local update
+_assert_eq "an attach never adopts an agent without keys" "$A2" "$(_target)"
 ln -sfn "$EMPTY" "$LINK"
 printf '%s\t%s\n' "$EMPTY" local >"$STATE/agent-link.origin"
 move "$A3" forwarded update
@@ -194,7 +205,7 @@ ln -sfn "$A2" "$LINK"
 
 echo "=== Link path safety ==="
 rm -f "$LINK"
-_agent "$LINK" >/dev/null
+_agent "$LINK"
 SSH_AUTH_SOCK="$A3" _ds agent-link repair-login
 _assert_true "a real socket at the link path is left alone" test -S "$LINK" -a ! -L "$LINK"
 _assert_contains "status explains a non-symlink link path" "not a symlink" "$(_ds agent-link status)"
@@ -203,7 +214,7 @@ sleep 0.2
 rm -f "$LINK"
 SPACED="$SOCKS/with space"
 mkdir -p "$SPACED"
-_agent "$SPACED/s" >/dev/null
+_agent "$SPACED/s"
 SSH_AUTH_SOCK="$SPACED/s" _ds agent-link repair-login
 _assert_eq "socket paths with spaces work" "$SPACED/s" "$(_target)"
 
@@ -238,6 +249,7 @@ _assert_eq "disabled: the client keeps its own agent" "$A2" "$out"
 echo "=== ds init ==="
 for shell in bash zsh; do
   command -v "$shell" >/dev/null 2>&1 || continue
+  ln -sfn "$A3" "$LINK"
   init=$(_ds init "$shell")
   _assert_contains "$shell init: has the agent-link block" "agent-link repair-login" "$init"
   # Inside a multiplexer, a dead socket switches to the link; a live
@@ -258,7 +270,51 @@ for shell in bash zsh; do
   got=$(HERDR_ENV=1 SSH_AUTH_SOCK="$A2" HISTFILE=/dev/null "${runner[@]}" \
     "$block"$'\n'"$report" 2>/dev/null </dev/null)
   _assert_eq "$shell init: a Herdr pane keeps a live registered agent" "$A2" "$got"
+  # A pane created before the tmux hook ran holds the link's own target.
+  ln -sfn "$A2" "$LINK"
+  got=$(TMUX=/tmp/fake,1,0 SSH_AUTH_SOCK="$A2" HISTFILE=/dev/null "${runner[@]}" \
+    "$block"$'\n'"$report" 2>/dev/null </dev/null)
+  _assert_eq "$shell init: a pane holding the link's own target uses the link" "$LINK" "$got"
 done
+
+# The login repair, as an interactive login on a terminal runs it, with a PATH
+# that has no external `command` (most Linux distributions): the emitted code
+# must not hand `command` to nohup as a program name.
+if command -v python3 >/dev/null 2>&1; then
+  echo "=== ds init login repair ==="
+  NOCMD="$ROOT/nocmd"
+  mkdir -p "$NOCMD"
+  for dir in /usr/local/bin /usr/bin /bin; do
+    [[ -d "$dir" ]] || continue
+    for tool in "$dir"/*; do
+      name=${tool##*/}
+      [[ "$name" != command && ! -e "$NOCMD/$name" ]] || continue
+      ln -s "$tool" "$NOCMD/$name" 2>/dev/null || true
+    done
+  done
+  rm -f "$NOCMD/ds"
+  ln -s "$DS" "$NOCMD/ds"
+  init=$(_ds init bash)
+  block=$(sed -n '/^# Agent link:/,/^unset _ds_l$/p' <<<"$init")
+  rm -f "$LINK"
+  SSH_AUTH_SOCK="$A2" PATH="$NOCMD" HISTFILE=/dev/null python3 -I -c '
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+try:
+    while os.read(fd, 65536):
+        pass
+except OSError:
+    pass
+os.waitpid(pid, 0)
+' "$NOCMD/bash" --norc --noprofile -i -c "$block" </dev/null >/dev/null 2>&1
+  for _ in $(seq 1 50); do
+    [[ -L "$LINK" ]] && break
+    sleep 0.1
+  done
+  _assert_eq "an interactive login on a terminal repairs the link in the background" "$A2" "$(_target)"
+fi
 
 if command -v tmux >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   echo "=== tmux hooks ==="
@@ -307,21 +363,50 @@ os.waitpid(pid, 0)
     done
     return 1
   }
+  wait_env() {
+    local want="SSH_AUTH_SOCK=$LINK" target="$1" i
+    for ((i = 0; i < 50; i++)); do
+      [[ "$(T show-environment "$target" SSH_AUTH_SOCK 2>/dev/null)" == "$want" ]] && return 0
+      sleep 0.1
+    done
+    return 1
+  }
   attach "$A3"
   _assert_true "an attaching client moves the link" wait_target "$A3"
-  sleep 0.5
-  _assert_eq "the session gets the link" "SSH_AUTH_SOCK=$LINK" "$(T show-environment -t s1 SSH_AUTH_SOCK)"
-  _assert_eq "the server gets the link" "SSH_AUTH_SOCK=$LINK" "$(T show-environment -g SSH_AUTH_SOCK)"
+  _assert_true "the session gets the link" wait_env "-t=s1"
+  _assert_true "the server gets the link" wait_env "-g"
   # Client creation times have one-second resolution.
   sleep 1.2
   attach "$A2"
   _assert_true "a newer client moves the link" wait_target "$A2"
+  _assert_true "the session gets the link back from the newer client" wait_env "-t=s1"
+  # The older client switching sessions fires client-session-changed, and
+  # tmux copies that client's socket into the target session: the link must
+  # stay with the newer client, and the session must get the link back.
+  oldest=$(T list-clients -F '#{client_created} #{client_name}' | sort -n | head -1 | cut -d' ' -f2)
+  SSH_AUTH_SOCK="$A3" T new-session -d -s s2 'sleep 300'
+  T switch-client -c "$oldest" -t s2
+  _assert_true "the switched-to session gets the link" wait_env "-t=s2"
+  _assert_eq "an older client switching sessions never moves the link" "$A2" "$(_target)"
+  T switch-client -c "$oldest" -t s1
   sleep 0.5
   newest=$(T list-clients -F '#{client_created} #{client_name}' | sort -n | tail -1 | cut -d' ' -f2)
   kill "$P2"
   sleep 0.3
   T detach-client -t "$newest"
   _assert_true "a dead newest client falls back to the older client's agent" wait_target "$A3"
+  # A ds attach hands the link to an existing server's sessions too.
+  T set-environment -t s2 SSH_AUTH_SOCK "$A3"
+  T set-environment -g SSH_AUTH_SOCK "$A3"
+  SHIM="$ROOT/shim"
+  mkdir -p "$SHIM"
+  printf '#!/bin/sh\nexec %s -L %s "$@"\n' "$(command -v tmux)" "$TMUX_SOCK" >"$SHIM/tmux"
+  chmod +x "$SHIM/tmux"
+  # shellcheck disable=SC2016 # Expanded by the sourced ds below.
+  PATH="$SHIM:$PATH" DS_SOURCED=1 SSH_AUTH_SOCK="$A3" bash -c \
+    '. "$0"; _agent_link_prepare_attach tmux' "$DS" </dev/null >/dev/null 2>&1
+  _assert_eq "a ds attach heals an existing session" "SSH_AUTH_SOCK=$LINK" "$(T show-environment -t s2 SSH_AUTH_SOCK)"
+  _assert_eq "a ds attach heals the server environment" "SSH_AUTH_SOCK=$LINK" "$(T show-environment -g SSH_AUTH_SOCK)"
   T kill-server >/dev/null 2>&1 || true
 fi
 

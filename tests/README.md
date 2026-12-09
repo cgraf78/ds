@@ -13,8 +13,8 @@ hooks on a private tmux server with two attached clients.
 `tests/agent-link-e2e.py` runs the same rules end to end: a private loopback
 `sshd` forwards real agents into logins that run `ds init` auto-attach on a
 private tmux server, then ET (`etserver` with a private FIFO) and Herdr cases
-when those tools are installed. It skips when `sshd` is missing, as on the
-portable CI runners.
+when those tools are installed. It skips when `sshd` is missing (some CI
+images); macOS and images that ship `sshd` run it.
 
 `tests/native-targets.py` exercises literal targeting and lifecycle races on
 private tmux sockets. `tests/target-completion.py` sends real Tab keystrokes

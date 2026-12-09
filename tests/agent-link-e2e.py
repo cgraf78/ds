@@ -239,7 +239,7 @@ class Fixture:
             env = self.base_env()
             os.execvpe("ssh", argv, env)
         _winsize(fd)
-        _drain_forever(fd)
+        _drain_forever(fd, pid)
         self.stack.callback(lambda: _kill(pid))
         return pid
 
@@ -248,7 +248,7 @@ class Fixture:
         if pid == 0:
             os.execvpe(argv[0], argv, self.base_env())
         _winsize(fd)
-        _drain_forever(fd)
+        _drain_forever(fd, pid)
         self.stack.callback(lambda: _kill(pid))
         return pid
 
@@ -267,18 +267,33 @@ class Fixture:
         ).stdout.strip()
 
 
-def _drain_forever(fd):
+TRANSCRIPTS: dict[int, bytearray] = {}
+
+
+def _drain_forever(fd, pid):
     """Keep reading a client's terminal so it never blocks on a full pty
-    buffer (a blocked ssh client stops relaying its forwarded agent)."""
+    buffer (a blocked ssh client stops relaying its forwarded agent). The
+    tail is kept for failure reports."""
+    buffer = TRANSCRIPTS.setdefault(pid, bytearray())
 
     def loop():
         try:
-            while os.read(fd, 65536):
-                pass
+            while chunk := os.read(fd, 65536):
+                buffer.extend(chunk)
+                del buffer[:-8192]
         except OSError:
             pass
 
     threading.Thread(target=loop, daemon=True).start()
+
+
+def report_failure(fixture, pid):
+    """Print what a failing login saw, and sshd's log."""
+    text = bytes(TRANSCRIPTS.get(pid, b"")).decode(errors="replace")
+    print("    client terminal tail:", text[-1500:].replace("\x1b", "^["))
+    log = fixture.root / "sshd.log"
+    if log.exists():
+        print("    sshd log tail:", log.read_text(errors="replace")[-1500:])
 
 
 def _winsize(fd):
@@ -320,13 +335,15 @@ def run(fixture: Fixture, sshd):
     fixture.start_sshd(sshd)
 
     print("=== ssh login with ds auto-attach ===")
-    fixture.interactive(a1)
+    c1 = fixture.interactive(a1)
     first = wait_for(lambda: forwarded(fixture.target()) and fixture.target())
     check(
         "an ssh -A login that auto-attaches moves the link to its forwarded agent",
         bool(first),
         fixture.target(),
     )
+    if not first:
+        report_failure(fixture, c1)
     wait_for(
         lambda: fixture.tmux("has-session", "-t", "=ds") == "" and fixture.tmux("list-clients")
     )
