@@ -28,6 +28,10 @@ export HOME="$TEST_HOME"
 unset XDG_CONFIG_HOME
 unset XDG_STATE_HOME
 unset DOTFILES_MUX HERDR_ENV HERDR_PANE_ID HERDR_SESSION HERDR_SOCKET_PATH
+# The caller's agent must not steer these tests: the agent link has its own
+# suite (agent-link-test), which runs with controlled agents.
+unset SSH_AUTH_SOCK
+export DS_AGENT_LINK=off
 export CONF_DIR="$TEST_HOME/.config/ds"
 mkdir -p "$CONF_DIR"
 
@@ -7211,7 +7215,7 @@ _attach_probe_pty() {
   if ((rc != 0)); then
     _fail "$desc (pty shell exited $rc)"
     sed 's/^/    pty-login: /' "$attach_probe_dir/pty.err" >&2
-  elif grep -v setlocale "$attach_probe_dir/pty.out" | grep -Eq "$attach_probe_error_re"; then
+  elif grep -Eq "$attach_probe_error_re" <<<"$(grep -v setlocale "$attach_probe_dir/pty.out")"; then
     _fail "$desc (snippet printed an error)"
     sed 's/^/    pty: /' "$attach_probe_dir/pty.out" >&2
   fi
@@ -8741,7 +8745,7 @@ EOF
 chmod +x "$payload_chmod_remote_bin/chmod"
 set +e
 printf '%s\n' private | DS_STATE_DIR="$payload_chmod_remote_state" REAL_CHMOD="$(command -v chmod)" \
-PATH="$payload_chmod_remote_bin:$PATH" sh -c "$remote_handoff_cmd" >/dev/null 2>&1
+  PATH="$payload_chmod_remote_bin:$PATH" sh -c "$remote_handoff_cmd" >/dev/null 2>&1
 rc=$?
 set -e
 _assert_exit "remote state writer: payload chmod failure propagates" 1 "$rc"

@@ -42,6 +42,15 @@ runs `herdr --remote` on the caller and leaves transport policy to OpenSSH.
 State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
 `0700`); `DS_STATE_DIR` overrides it.
 
+The SSH agent link (`_agent_link_*`, `ds agent-link`) is the only code that
+moves `~/.ssh/auth_sock` (or `DS_AGENT_LINK`). Only a new attach moves it:
+the local attach paths (`_agent_link_prepare_attach`, never `_remote` or
+`herdr --remote`) and the tmux hooks it installs at index 150. `ds init`
+logins only repair a target that no longer answers, and panes only adopt the
+link when their socket is missing or gone. A forwarded agent never displaces
+a live local one; the origin is recorded per target in `agent-link.origin`.
+Hook and background modes stay silent and exit 0.
+
 ## Invariants
 
 - `DS_SOURCED=1` loads `bin/ds` functions without arg parsing (tests).
@@ -60,7 +69,7 @@ State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
 
 - Local: `bash tests/ds-ci`. It runs ShellCheck over the `program` rows
   of `.github/shellcheck-files.txt` unconditionally (fails without
-  `shellcheck`), then `tests/install-test` and `tests/ds-test`.
+  `shellcheck`), then `tests/install-test`, `tests/ds-test`, and `tests/agent-link-test`.
 - CI: `DS_SKIP_SHELLCHECK=1 bash tests/ds-ci` on the full matrix, on
   every PR and push to `main`. The shared `tmux-pinned` profile supplies
   the executable required by the Linux and macOS runs.

@@ -40,6 +40,10 @@ ds \- create and attach to local or remote dev sessions
 .B ds
 .B resurrect restore
 .RI [ file ]
+.br
+.B ds
+.B agent-link
+.RB < status | path | repair-login | "tmux-hooks --apply" >
 .SH DESCRIPTION
 .B ds
 creates development sessions locally or on remote hosts. tmux is the default.
@@ -201,6 +205,14 @@ defaults to
 Complete runtime state directory. Overrides
 .BR XDG_STATE_HOME .
 .TP
+.B DS_AGENT_LINK
+Absolute path of the SSH agent link. Defaults to
+.IR ~/.ssh/auth_sock .
+.B off
+or
+.B 0
+disables it; any other relative value also disables it.
+.TP
 .B PREFIX
 Base directory used by
 .IR install.sh
@@ -228,6 +240,48 @@ resolves its checkout-owned
 directory through the installed command symlink. External package layouts may
 instead place a copied command beside
 .IR ../lib/ds/plugins .
+.SH SSH AGENT LINK
+ds keeps one stable symlink,
+.I ~/.ssh/auth_sock
+by default, aimed at the SSH agent of the newest attached tmux or Herdr client,
+and hands that link to the multiplexer instead of the client's own socket.
+Before ds starts or attaches a local client it moves the link to the client's
+agent and exports the link for everything it starts; for tmux it also sets the
+link in the global environment and every session.
+.PP
+.B agent-link tmux-hooks --apply
+installs
+.BR client-attached[150] ,
+.BR client-session-changed[150] ,
+and
+.B client-detached[150]
+hooks on the tmux server that runs it, so plain tmux attaches follow too:
+.PP
+.nf
+run-shell 'if command -v ds >/dev/null 2>&1; then ds agent-link tmux-hooks --apply >/dev/null 2>&1; fi'
+.fi
+.PP
+Run it without
+.BR -b .
+A client older than the last mover never moves the link. When the client whose
+agent the link points at detaches, the link falls back to the newest remaining
+client whose agent answers; a local agent that still answers is kept.
+.PP
+With
+.BR "ds init" ,
+an interactive login on a terminal outside a multiplexer repairs the link in the
+background only when its target no longer answers; a shell inside tmux, Herdr,
+screen, or Zellij uses the link when its own socket is missing or gone.
+Command sessions never move the link.
+.PP
+A candidate must be a socket the user owns, in a directory the user owns, and
+answer
+.B ssh-add -l
+with keys within two seconds. A forwarded agent never displaces a local agent
+that still answers. Anything at the link path that is not a symlink is left
+alone.
+.B agent-link status
+reports the link, its target, and whether the agent answers.
 .SH TMUX RESURRECT INTEGRATION
 The
 .B resurrect save
