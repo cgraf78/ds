@@ -314,6 +314,22 @@ os.waitpid(pid, 0)
     sleep 0.1
   done
   _assert_eq "an interactive login on a terminal repairs the link in the background" "$A2" "$(_target)"
+  # A command already queued on the terminal (as ET --command types it) is a
+  # command session: no repair. pty-login.py queues it before the shell starts.
+  for shell in bash zsh; do
+    command -v "$shell" >/dev/null 2>&1 || continue
+    init=$(_ds init "$shell")
+    block=$(sed -n '/^# Agent link:/,/^unset _ds_l/p' <<<"$init")
+    case "$shell" in
+      bash) runner=("$NOCMD/bash" --norc --noprofile -i -c) ;;
+      zsh) runner=("$(command -v zsh)" -f -i -c) ;;
+    esac
+    rm -f "$LINK"
+    SSH_AUTH_SOCK="$A2" PATH="$NOCMD" HISTFILE=/dev/null python3 -I "$SCRIPT_DIR/pty-login.py" \
+      --timeout 10 "true"$'\n' -- "${runner[@]}" "$block"$'\n''read -r _line' >/dev/null 2>&1 || true
+    sleep 1
+    _assert_eq "$shell init: a queued command on the terminal never repairs the link" "" "$(_target)"
+  done
 fi
 
 if command -v tmux >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
