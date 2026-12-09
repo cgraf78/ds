@@ -45,7 +45,9 @@ State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
 The SSH agent link (`_agent_link_*`, `ds agent-link`) is the only code that
 moves `~/.ssh/auth_sock` (or `DS_AGENT_LINK`). Only a new attach moves it:
 the local attach paths (`_agent_link_prepare_attach`, never `_remote` or
-`herdr --remote`) and the tmux hooks it installs at index 150. `ds init`
+`herdr --remote`) and the tmux hooks at index 150, installed by
+`tmux-hooks --apply` or embedded from `tmux-hooks --print`. Both build from
+`_agent_link_tmux_hook_specs`; the hook argv is a stable interface. `ds init`
 logins only repair a target that no longer answers, and panes only adopt the
 link when their socket is missing or gone. A forwarded agent never displaces
 a live local one; the origin is recorded per target in `agent-link.origin`.

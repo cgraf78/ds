@@ -444,10 +444,11 @@ INIT_EOF
 # client's own socket.
 #
 # Rules: only a new attach moves the link (ds attach, or the tmux hooks from
-# `ds agent-link tmux-hooks --apply`). A login shell only repairs a link whose
-# target no longer answers. A forwarded agent never displaces a local agent
-# that still answers. A candidate must answer `ssh-add -l` with exit 0; the
-# probe uses the path as given, so user-managed agent symlinks keep working.
+# `ds agent-link tmux-hooks --apply` or the static lines `--print` emits). A
+# login shell only repairs a link whose target no longer answers. A
+# forwarded agent never displaces a local agent that still answers. A
+# candidate must answer `ssh-add -l` with exit 0; the probe uses the path as
+# given, so user-managed agent symlinks keep working.
 
 _DS_AGENT_LINK_PROBE_SECONDS=2
 _DS_AGENT_LINK_LOCK_STALE_SECONDS=30
@@ -1005,23 +1006,77 @@ _agent_link_tmux_detached() {
   _agent_link_tmux_publish
 }
 
-# Install this ds's hooks on the tmux server that runs this command (the
-# tmux config runs it with run-shell). Fixed indexes make a reload replace
-# them instead of adding copies.
-_agent_link_tmux_hooks() {
-  local self cmd index="$_DS_AGENT_LINK_HOOK_INDEX" attached detached
-  self="$_DS_SELF"
-  # The path is spliced into tmux and shell command strings: allow only
-  # characters that need no quoting in either.
-  [[ "$self" =~ ^/[A-Za-z0-9._/+-]+$ ]] || return 0
+# The path is spliced into tmux and shell command strings: allow only
+# characters that need no quoting in either.
+_DS_AGENT_LINK_HOOK_PATH_RE='^/[A-Za-z0-9._/+-]+$'
+# `--print --ds` also takes a literal leading ~/ (expanded by the hook's
+# /bin/sh) so a static config line works for any HOME.
+_DS_AGENT_LINK_HOOK_HOME_PATH_RE='^~/[A-Za-z0-9._/+-]+$'
+
+# Print the agent-link hooks that call the ds at SELF, one "HOOK COMMAND"
+# pair per line (hook names have no spaces). --apply and --print both build
+# from this, so a static config line stays what --apply installs. The hook
+# argv (`agent-link tmux-attached x<hook_client> x<client_name>`,
+# `agent-link tmux-detached x<hook_client>`) is a stable interface: static
+# configs embed it.
+_agent_link_tmux_hook_specs() {
+  local self="$1" index="$_DS_AGENT_LINK_HOOK_INDEX" attached detached
   # A nonzero run-shell status shows the pane's output in view mode, so the
   # hook always succeeds (an older ds, or one that cannot resolve its state).
   attached="if [ -x $self ]; then $self agent-link tmux-attached x#{q:hook_client} x#{q:client_name} >/dev/null 2>&1; fi; true"
   detached="if [ -x $self ]; then $self agent-link tmux-detached x#{q:hook_client} >/dev/null 2>&1; fi; true"
-  cmd="run-shell -b '$attached'"
-  tmux set-hook -g "client-attached[$index]" "$cmd" 2>/dev/null || return 0
-  tmux set-hook -g "client-session-changed[$index]" "$cmd" 2>/dev/null || true
-  tmux set-hook -g "client-detached[$index]" "run-shell -b '$detached'" 2>/dev/null || true
+  printf '%s\n' \
+    "client-attached[$index] run-shell -b '$attached'" \
+    "client-session-changed[$index] run-shell -b '$attached'" \
+    "client-detached[$index] run-shell -b '$detached'"
+}
+
+# Install this ds's hooks on the tmux server that runs this command (the
+# tmux config runs it with run-shell). Fixed indexes make a reload replace
+# them instead of adding copies.
+_agent_link_tmux_hooks() {
+  local self="$_DS_SELF" hook cmd first=1
+  [[ "$self" =~ $_DS_AGENT_LINK_HOOK_PATH_RE ]] || return 0
+  while read -r hook cmd; do
+    if ((first)); then
+      # No server to talk to: skip the rest quietly.
+      tmux set-hook -g "$hook" "$cmd" 2>/dev/null || return 0
+      first=0
+    else
+      tmux set-hook -g "$hook" "$cmd" 2>/dev/null || true
+    fi
+  done < <(_agent_link_tmux_hook_specs "$self")
+}
+
+# Print the hooks as tmux config lines with the same effect as --apply:
+# `set-hook -g HOOK "run-shell -b '...'"`. The double-quoted tmux string
+# holds no $, \, or leading ~, so tmux passes it to set-hook unchanged.
+# PATH (--ds) defaults to this ds.
+_agent_link_tmux_hooks_print() {
+  local self="$_DS_SELF" hook cmd
+  while (($#)); do
+    case "$1" in
+      --ds)
+        [[ $# -ge 2 ]] || {
+          _agent_link_usage >&2
+          return 1
+        }
+        self="$2"
+        shift 2
+        ;;
+      *)
+        _agent_link_usage >&2
+        return 1
+        ;;
+    esac
+  done
+  if [[ ! "$self" =~ $_DS_AGENT_LINK_HOOK_PATH_RE && ! "$self" =~ $_DS_AGENT_LINK_HOOK_HOME_PATH_RE ]]; then
+    printf 'ds: agent-link tmux-hooks --print: %s: need an absolute path or one starting with ~/, using only A-Z a-z 0-9 . _ / + -\n' "$self" >&2
+    return 1
+  fi
+  while read -r hook cmd; do
+    printf 'set-hook -g %s "%s"\n' "$hook" "$cmd"
+  done < <(_agent_link_tmux_hook_specs "$self")
 }
 
 _agent_link_status() {
@@ -1058,6 +1113,7 @@ usage: ds agent-link status
        ds agent-link path
        ds agent-link repair-login
        ds agent-link tmux-hooks --apply
+       ds agent-link tmux-hooks --print [--ds PATH]
 USAGE
 }
 
@@ -1085,11 +1141,17 @@ _do_agent_link() {
       _agent_link_tmux_detached "$@" >/dev/null 2>&1 || true
       ;;
     tmux-hooks)
-      [[ "${2:-}" == --apply ]] || {
-        _agent_link_usage >&2
-        return 1
-      }
-      _agent_link_tmux_hooks >/dev/null 2>&1 || true
+      case "${2:-}" in
+        --apply) _agent_link_tmux_hooks >/dev/null 2>&1 || true ;;
+        --print)
+          shift 2
+          _agent_link_tmux_hooks_print "$@"
+          ;;
+        *)
+          _agent_link_usage >&2
+          return 1
+          ;;
+      esac
       ;;
     -h | --help | help) _agent_link_usage ;;
     *)

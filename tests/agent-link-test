@@ -37,16 +37,25 @@ LINK="$HOME/.ssh/auth_sock"
 STATE="$HOME/.local/state/ds"
 AGENT_PIDS=()
 OTHER_PIDS=()
+# Private tmux servers (-L names) and the socket files they create, recorded
+# as each server starts so cleanup removes exactly those files.
+TMUX_SERVERS=()
+TMUX_SOCK_FILES=()
 
 # Stop this suite's agents and tmux server, then run the helpers' cleanup,
 # which owns the suite temporary root.
 _agent_link_cleanup() {
-  local pid
+  local pid name
   for pid in "${AGENT_PIDS[@]}" "${OTHER_PIDS[@]}"; do
     kill "$pid" 2>/dev/null || true
   done
-  if [[ -n "${TMUX_SOCK:-}" ]] && command -v tmux >/dev/null 2>&1; then
-    tmux -L "$TMUX_SOCK" kill-server >/dev/null 2>&1 || true
+  if command -v tmux >/dev/null 2>&1; then
+    for name in "${TMUX_SERVERS[@]}"; do
+      tmux -L "$name" kill-server >/dev/null 2>&1 || true
+    done
+  fi
+  if ((${#TMUX_SOCK_FILES[@]})); then
+    rm -f -- "${TMUX_SOCK_FILES[@]}"
   fi
   rm -rf "$SOCKS"
   _cleanup
@@ -349,12 +358,63 @@ set -g update-environment "SSH_AUTH_SOCK"
 run-shell 'if command -v ds >/dev/null 2>&1; then ds agent-link tmux-hooks --apply >/dev/null 2>&1; fi'
 CONF
   T() { tmux -L "$TMUX_SOCK" "$@"; }
+  TMUX_SERVERS+=("$TMUX_SOCK")
   SSH_AUTH_SOCK="$A2" tmux -L "$TMUX_SOCK" -f "$ROOT/tmux.conf" new-session -d -s s1 'sleep 300'
+  TMUX_SOCK_FILES+=("$(T display-message -p '#{socket_path}')")
   hooks=$(T show-hooks -g)
   _assert_contains "hooks are installed at config load" "client-attached[150]" "$hooks"
   T source-file "$ROOT/tmux.conf"
   count=$(T show-hooks -g | grep -c '\[150\]' || true)
   _assert_eq "a config reload does not duplicate hooks" "3" "$count"
+  # Static config lines from --print install exactly what --apply does.
+  PRINT_SOCK="ds-agent-link-print-$$"
+  P() { tmux -L "$PRINT_SOCK" "$@"; }
+  TMUX_SERVERS+=("$PRINT_SOCK")
+  _ds agent-link tmux-hooks --print --ds "$BIN/ds" >"$ROOT/print.conf"
+  P -f /dev/null new-session -d -s p1 'sleep 300'
+  TMUX_SOCK_FILES+=("$(P display-message -p '#{socket_path}')")
+  P source-file "$ROOT/print.conf"
+  _assert_eq "--print lines install the hooks --apply installs" \
+    "$(T show-hooks -g | grep '\[150\]')" "$(P show-hooks -g | grep '\[150\]')"
+  # The ~/ form reaches the hook's shell unexpanded, and that shell finds ds
+  # under the server's HOME with the documented argv.
+  P kill-server >/dev/null 2>&1 || true
+  mkdir -p "$HOME/.local/bin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>%s\n' "$ROOT/hook-argv" >"$HOME/.local/bin/ds"
+  chmod +x "$HOME/.local/bin/ds"
+  # shellcheck disable=SC2088 # The literal ~/ is the form under test.
+  _ds agent-link tmux-hooks --print --ds '~/.local/bin/ds' >"$ROOT/print-home.conf"
+  P -f "$ROOT/print-home.conf" new-session -d -s p1 'sleep 300'
+  # shellcheck disable=SC2088 # Match the literal path tmux stores.
+  _assert_contains "tmux keeps the ~/ path for the hook's shell" \
+    "~/.local/bin/ds agent-link tmux-detached" "$(P show-hooks -g)"
+  TERM=xterm-256color python3 -I -c '
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+try:
+    while os.read(fd, 65536):
+        pass
+except OSError:
+    pass
+os.waitpid(pid, 0)
+' tmux -L "$PRINT_SOCK" attach -t p1 </dev/null >/dev/null 2>&1 &
+  OTHER_PIDS+=("$!")
+  hook_argv() {
+    local i
+    for ((i = 0; i < 50; i++)); do
+      [[ -s "$ROOT/hook-argv" ]] && return 0
+      sleep 0.1
+    done
+    return 1
+  }
+  _assert_true "an attach runs the ~/ hook" hook_argv
+  print_client=$(P list-clients -F '#{client_name}' | head -1)
+  _assert_eq "the hook passes the documented argv" \
+    "agent-link tmux-attached x$print_client x$print_client" "$(head -1 "$ROOT/hook-argv")"
+  P kill-server >/dev/null 2>&1 || true
+  rm -f "$HOME/.local/bin/ds"
   # Attach a client on a pseudo-terminal of a fixed size. BSD and util-linux
   # script(1) differ, and BSD script gives up without a terminal on stdin.
   attach() {
@@ -436,5 +496,44 @@ _assert_exit "an unknown subcommand fails" 1 "$rc"
 rc=0
 _ds agent-link tmux-attached x x >/dev/null 2>&1 || rc=$?
 _assert_exit "hook modes stay silent and succeed without tmux" 0 "$rc"
+
+echo "=== tmux-hooks --print ==="
+out=$(_ds agent-link tmux-hooks --print --ds /opt/ds/bin/ds)
+_assert_eq "--print with an absolute path prints the three hook lines" \
+  "set-hook -g client-attached[150] \"run-shell -b 'if [ -x /opt/ds/bin/ds ]; then /opt/ds/bin/ds agent-link tmux-attached x#{q:hook_client} x#{q:client_name} >/dev/null 2>&1; fi; true'\"
+set-hook -g client-session-changed[150] \"run-shell -b 'if [ -x /opt/ds/bin/ds ]; then /opt/ds/bin/ds agent-link tmux-attached x#{q:hook_client} x#{q:client_name} >/dev/null 2>&1; fi; true'\"
+set-hook -g client-detached[150] \"run-shell -b 'if [ -x /opt/ds/bin/ds ]; then /opt/ds/bin/ds agent-link tmux-detached x#{q:hook_client} >/dev/null 2>&1; fi; true'\"" \
+  "$out"
+# shellcheck disable=SC2088 # The literal ~/ is the form under test.
+out=$(_ds agent-link tmux-hooks --print --ds '~/.local/bin/ds')
+_assert_eq "--print with a ~/ path prints the three hook lines" \
+  "set-hook -g client-attached[150] \"run-shell -b 'if [ -x ~/.local/bin/ds ]; then ~/.local/bin/ds agent-link tmux-attached x#{q:hook_client} x#{q:client_name} >/dev/null 2>&1; fi; true'\"
+set-hook -g client-session-changed[150] \"run-shell -b 'if [ -x ~/.local/bin/ds ]; then ~/.local/bin/ds agent-link tmux-attached x#{q:hook_client} x#{q:client_name} >/dev/null 2>&1; fi; true'\"
+set-hook -g client-detached[150] \"run-shell -b 'if [ -x ~/.local/bin/ds ]; then ~/.local/bin/ds agent-link tmux-detached x#{q:hook_client} >/dev/null 2>&1; fi; true'\"" \
+  "$out"
+if [[ "$DS" =~ ^/[A-Za-z0-9._/+-]+$ ]]; then
+  out=$(_ds agent-link tmux-hooks --print)
+  _assert_contains "--print defaults to this ds" "if [ -x $DS ]; then $DS agent-link" "$out"
+else
+  rc=0
+  _ds agent-link tmux-hooks --print >/dev/null 2>&1 || rc=$?
+  _assert_exit "--print rejects this checkout's unquotable path" 1 "$rc"
+fi
+# shellcheck disable=SC2016,SC2088 # Literal $ and ~ forms under test.
+for bad in relative/ds '~user/ds' '~' '/a b/ds' '/a$b/ds' "/a'b/ds" '/a"b/ds' '/a\b/ds' '/a;b/ds' '/~/ds/~' ''; do
+  rc=0
+  out=$(_ds agent-link tmux-hooks --print --ds "$bad" 2>&1) || rc=$?
+  _assert_exit "--print rejects --ds '$bad'" 1 "$rc"
+  _assert_not_contains "--print prints no hook for --ds '$bad'" "set-hook" "$out"
+done
+rc=0
+_ds agent-link tmux-hooks --print --ds >/dev/null 2>&1 || rc=$?
+_assert_exit "--print rejects --ds without a path" 1 "$rc"
+rc=0
+_ds agent-link tmux-hooks --print --bogus >/dev/null 2>&1 || rc=$?
+_assert_exit "--print rejects an unknown option" 1 "$rc"
+rc=0
+_ds agent-link tmux-hooks >/dev/null 2>&1 || rc=$?
+_assert_exit "tmux-hooks needs --apply or --print" 1 "$rc"
 
 _test_summary
