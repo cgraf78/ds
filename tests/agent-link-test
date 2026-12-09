@@ -292,8 +292,11 @@ if command -v python3 >/dev/null 2>&1; then
       ln -s "$tool" "$NOCMD/$name" 2>/dev/null || true
     done
   done
-  rm -f "$NOCMD/ds"
+  rm -f "$NOCMD/ds" "$NOCMD/bash"
   ln -s "$DS" "$NOCMD/ds"
+  # ds needs Bash 4 first on PATH; macOS's /bin/bash is 3.2, whose queued-
+  # input probe never skips (documented in `ds init`).
+  ln -s "$BASH" "$NOCMD/bash"
   init=$(_ds init bash)
   block=$(sed -n '/^# Agent link:/,/^unset _ds_l/p' <<<"$init")
   rm -f "$LINK"
