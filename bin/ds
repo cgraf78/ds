@@ -2591,13 +2591,15 @@ INIT_EOF
         fi
 INIT_EOF
   # shellcheck disable=SC2016 # Emitted shell code expands at login.
-  printf '    elif [[ -n "${SSH_AUTH_SOCK:-}" && -t 0 && %s && ! "$SSH_AUTH_SOCK" -ef "$_ds_l" ]]; then\n' \
-    "$(_init_opt_out_test)"
+  # Same login gate as auto-attach: a queued input line (an ET --command
+  # being typed in) is a command session, not a login.
+  printf '    elif [[ -n "${SSH_AUTH_SOCK:-}" && -t 0 && %s && ! "$SSH_AUTH_SOCK" -ef "$_ds_l" ]] && ! %s; then\n' \
+    "$(_init_opt_out_test)" "$(_init_queued_probe "$1")"
   cat <<'INIT_EOF'
         ( command nohup ds agent-link repair-login >/dev/null 2>&1 </dev/null & )
     fi
 fi
-unset _ds_l
+unset _ds_l _ds_ready
 INIT_EOF
 }
 

@@ -180,7 +180,13 @@ class Fixture:
             "unset TMUX TMUX_PANE BASH_ENV ENV ZDOTDIR\n"
             'cd "$HOME" || exit 1\n'
             'if [ -n "$SSH_ORIGINAL_COMMAND" ]; then exec /bin/sh -c "$SSH_ORIGINAL_COMMAND"; fi\n'
-            f"exec {shell_path} -l\n"
+            # System-wide zsh rc files differ by distribution (and some run an
+            # interactive compinit audit), so the login reads only the fixture's.
+            + (
+                f"exec {shell_path} -o no_global_rcs -l\n"
+                if shell == "zsh"
+                else f"exec {shell_path} -l\n"
+            )
         )
         login.chmod(0o755)
         config = self.root / "sshd_config"

@@ -256,7 +256,7 @@ for shell in bash zsh; do
   # deliberate agent is kept. Run the emitted block in a non-login shell.
   # shellcheck disable=SC2016 # Expanded by the shell under test.
   report='printf "%s" "$SSH_AUTH_SOCK"'
-  block=$(sed -n '/^# Agent link:/,/^unset _ds_l$/p' <<<"$init")
+  block=$(sed -n '/^# Agent link:/,/^unset _ds_l/p' <<<"$init")
   case "$shell" in
     bash) runner=(bash --norc --noprofile -i -c) ;;
     zsh) runner=(zsh -f -i -c) ;;
@@ -295,7 +295,7 @@ if command -v python3 >/dev/null 2>&1; then
   rm -f "$NOCMD/ds"
   ln -s "$DS" "$NOCMD/ds"
   init=$(_ds init bash)
-  block=$(sed -n '/^# Agent link:/,/^unset _ds_l$/p' <<<"$init")
+  block=$(sed -n '/^# Agent link:/,/^unset _ds_l/p' <<<"$init")
   rm -f "$LINK"
   SSH_AUTH_SOCK="$A2" PATH="$NOCMD" HISTFILE=/dev/null python3 -I -c '
 import os, pty, sys
