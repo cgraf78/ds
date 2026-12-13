@@ -1566,9 +1566,9 @@ _upterm_push_share_info() {
   # shellcheck disable=SC2029 # remote policy is deliberately expanded by the peer shell.
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$DS_UPTERM_PUSH" "$remote_cmd" \
     <"$DS_SHARE_INFO_FILE" 2>/dev/null || {
-    echo "ds: failed to push share info to $DS_UPTERM_PUSH" >&2
-    return 1
-  }
+      echo "ds: failed to push share info to $DS_UPTERM_PUSH" >&2
+      return 1
+    }
   echo "ds: pushed share info to $DS_UPTERM_PUSH:$remote_file"
 }
 
