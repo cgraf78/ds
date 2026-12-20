@@ -237,10 +237,8 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
         argv = pathlib.Path(self.tmp.name) / "handoff"
         self.stub("ssh", 'cat > "$PROBE_HANDOFF"')
         self.stub("et", 'printf "%s\\n" "$@"')
-        result = self.ds(
-            "-k", "--target", "@work space", "fixture", "-c", "et", PROBE_HANDOFF=str(argv)
-        )
-        self.assertEqual(argv.read_text().splitlines(), ["-k", "--target", "@work space"])
+        result = self.ds("--target", "@work space", "fixture", "-c", "et", PROBE_HANDOFF=str(argv))
+        self.assertEqual(argv.read_text().splitlines(), ["--target", "@work space"])
         self.assertEqual(result.stdout.strip(), "fixture")
 
     def test_remote_et_hands_off_an_explicitly_local_address(self):

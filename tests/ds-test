@@ -7837,7 +7837,7 @@ printf 'SSH_ARG=%s\n' "$@" >> "${REMOTE_LOG:-/dev/null}"
 if [[ "${MOCK_SSH_FAIL:-0}" == "1" ]]; then
     exit 42
 fi
-if [[ -n "${MOCK_SSH_HANDOFF_STATE:-}" ]]; then
+if [[ -n "${MOCK_SSH_HANDOFF_STATE:-}" && $1 != -t ]]; then
     # Execute the real remote writer against a disposable peer state directory.
     [[ $# == 2 && $1 == server1 ]] || exit 45
     DS_STATE_DIR="$MOCK_SSH_HANDOFF_STATE" exec /bin/sh -c "${!#}"
@@ -8257,22 +8257,6 @@ for et_herdr_shell in bash zsh; do
   _assert_eq "Herdr ET ($et_herdr_shell): does not probe or start tmux on the peer" \
     '' "$(cat "$TMUX_LOG")"
   _assert_file_missing "Herdr ET ($et_herdr_shell): consumes the handoff" "$et_herdr_state/attach-next"
-
-  if [[ -x "$et_herdr_bin/jq" ]]; then
-    _run_herdr_ds MOCK_SSH_HANDOFF_STATE="$et_herdr_state" "$ds_cli" --mux herdr -l server1 -c et
-    _assert_exit "Herdr ET ($et_herdr_shell): remote list dispatches" 0 "$herdr_rc"
-    _assert_eq "Herdr ET ($et_herdr_shell): list retains the explicit mux" \
-      $'--mux\nherdr\n-l' "$(cat "$et_herdr_state/attach-next")"
-    # shellcheck disable=SC2016 # The receiver shell expands its own first argument.
-    _attach_probe_pty "Herdr ET ($et_herdr_shell): list on remote login" '' /usr/bin/env \
-      "MOCK_HERDR_SESSIONS=$herdr_inventory" "${et_herdr_login[@]}" \
-      'source "$1"; exit 7' "$et_herdr_shell" "$et_herdr_fixture/$et_herdr_shell.init"
-    _assert_contains "Herdr ET ($et_herdr_shell): returns the peer's native session inventory" \
-      'project.v2' "$(cat "$attach_probe_dir/pty.out")"
-    _assert_eq "Herdr ET ($et_herdr_shell): remote list does not attach or run tmux" \
-      'session list --json' "$(cat "$herdr_log" "$TMUX_LOG")"
-    _assert_file_missing "Herdr ET ($et_herdr_shell): consumes management handoff" "$et_herdr_state/attach-next"
-  fi
 done
 
 printf '%s\n' 'herdr-et-test et' >"$CONF_DIR/connect-herdr-test.conf"
@@ -8298,13 +8282,15 @@ _assert_exit 'ET: tmux preference uses the existing transport' 0 "$herdr_rc"
 _assert_eq 'ET: tmux preference uses a local address on the peer' \
   'SSH_STDIN[0]=:ds' "$(grep '^SSH_STDIN\[' "$REMOTE_LOG")"
 
-for et_one_shot in '-l' '-k herdr-et-test:dev' '--no-attach' '--share-via upterm'; do
+for et_one_shot in '-l' '-k herdr-et-test:dev' '--no-attach'; do
   read -r -a et_args <<<"$et_one_shot"
   [[ "$et_one_shot" == -k* ]] || et_args+=(herdr-et-test)
-  _run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_READ_STDIN=1 "$ds_cli" "${et_args[@]}"
+  _run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" "${et_args[@]}"
   _assert_exit "Herdr preference: remote $et_one_shot keeps the default path" 0 "$herdr_rc"
+  _assert_contains "Herdr preference: remote $et_one_shot bypasses configured ET" \
+    'SSH_ARGS=-t -- herdr-et-test' "$(cat "$REMOTE_LOG")"
   _assert_not_contains "Herdr preference: remote $et_one_shot needs explicit mux selection" \
-    'SSH_STDIN[0]=--mux' "$(cat "$REMOTE_LOG")"
+    '--mux\ herdr' "$(cat "$REMOTE_LOG")"
 done
 
 _run_herdr_ds "$ds_cli" --mux herdr server1:dev -c autossh
@@ -8376,9 +8362,15 @@ _assert_eq "Herdr plugin: the default session crosses a declared plugin" \
   $'PLUGIN_ACTION=session\nPLUGIN_ARGV=[--mux][herdr][:ds]' "$(cat "$REMOTE_LOG")"
 
 _run_herdr_ds "$ds_cli" --mux herdr -l server1 -c herdrplug
-_assert_exit "Herdr plugin: a one-shot list goes through a declared plugin" 0 "$herdr_rc"
-_assert_eq "Herdr plugin: the list keeps the explicit peer mux" \
-  $'PLUGIN_ACTION=list\nPLUGIN_ARGV=[--mux][herdr][-l]' "$(cat "$REMOTE_LOG")"
+_assert_exit "Herdr plugin: one-shot list succeeds" 0 "$herdr_rc"
+_assert_contains "Herdr plugin: Herdr support alone leaves management on SSH" \
+  'SSH_ARGS=-t -- server1' "$(cat "$REMOTE_LOG")"
+_assert_contains "Herdr plugin: the list keeps the explicit peer mux" \
+  '--mux\ herdr\ -l' "$(cat "$REMOTE_LOG")"
+
+_run_herdr_ds "$ds_cli" --mux herdr -l server1 -c plainplug
+_assert_exit "Herdr plugin: SSH management needs no plugin Herdr support" 0 "$herdr_rc"
+_assert_contains "Herdr plugin: SSH carries the requested mux" '--mux\ herdr\ -l' "$(cat "$REMOTE_LOG")"
 
 _run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" --mux tmux server1:dev -c herdrplug
 _assert_exit "Herdr plugin: explicit tmux still wins over a declared plugin" 0 "$herdr_rc"
@@ -8404,13 +8396,17 @@ rm -f "$CONF_DIR/connect-herdr-plugin.conf"
 cp "$CONF_DIR/connect-herdrplug.sh" "$CONF_DIR/connect-tailfalse.sh"
 cat >>"$CONF_DIR/connect-tailfalse.sh" <<'EOF'
 _connect_tailfalse() { _record_plugin_call "$@"; }
-_connect_tailfalse_supports() { [[ "$1" == herdr ]]; }
+_connect_tailfalse_supports() { [[ "$1" == herdr || "$1" == management ]]; }
 false
 EOF
 _run_herdr_ds "$ds_cli" --mux herdr server1:dev -c tailfalse
 _assert_exit "Herdr plugin: a failing last top-level command keeps the declaration" 0 "$herdr_rc"
 _assert_eq "Herdr plugin: the declared plugin with a failing tail is called" \
   $'PLUGIN_ACTION=session\nPLUGIN_ARGV=[--mux][herdr][:dev]' "$(cat "$REMOTE_LOG")"
+_run_herdr_ds "$ds_cli" --mux herdr -l server1 -c tailfalse
+_assert_exit "Herdr plugin: management declaration survives a failing tail" 0 "$herdr_rc"
+_assert_eq "Herdr plugin: both capabilities deliver the list to the plugin" \
+  $'PLUGIN_ACTION=list\nPLUGIN_ARGV=[--mux][herdr][-l]' "$(cat "$REMOTE_LOG")"
 
 # The capability probe must not disturb the real load. A load guard still
 # sees a fresh shell, so top-level declarations (local to whichever ds
@@ -8444,9 +8440,17 @@ _run_herdr_ds "$ds_cli" --mux herdr server1:dev -c brokenplug
 _assert_exit "Herdr plugin: a broken plugin fails closed" 1 "$herdr_rc"
 _assert_contains "Herdr plugin: a broken plugin's own error stays visible" \
   'connect-brokenplug.sh' "$herdr_output"
-rm -f "$CONF_DIR"/connect-{plainplug,herdrplug,otherplug,tailfalse,stateplug,roplug,brokenplug}.sh
+cat >"$CONF_DIR/connect-failedprobe.sh" <<'EOF'
+_connect_failedprobe() { echo connected >"$REMOTE_LOG"; }
+_connect_failedprobe_supports() { return 127; }
+EOF
+for invalid_method in brokenplug failedprobe unsupported -; do
+  _run_herdr_ds "$ds_cli" --killall server1 -c "$invalid_method"
+  _assert_exit "management: rejects $invalid_method" 1 "$herdr_rc"
+  _assert_eq "management: $invalid_method cannot fall through to SSH" '' "$(cat "$REMOTE_LOG")"
+done
+rm -f "$CONF_DIR"/connect-{plainplug,herdrplug,otherplug,tailfalse,stateplug,roplug,brokenplug,failedprobe}.sh
 rm -f "$CONF_DIR/connect-herdr-test.conf"
-rm -f "$MOCK_BIN/herdr"
 
 # Test SSH remote dispatch (dev profile session)
 result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev \
@@ -8508,6 +8512,7 @@ _assert_contains "ssh remote omitted session: passes ds session" ':ds' "$remote_
 
 # Connect plugins receive the same normalized default session for handoff.
 cat >"$CONF_DIR/connect-capture.sh" <<'EOF'
+_connect_capture_supports() { [[ "$1" == management ]]; }
 _connect_capture() {
   printf 'PLUGIN_HOST=%s\n' "$1" >"${REMOTE_LOG:-/dev/null}"
   printf 'PLUGIN_CMD=%s\n' "$2" >>"${REMOTE_LOG:-/dev/null}"
@@ -8531,6 +8536,10 @@ result=$(_run_remote "HOST=server1 ACTION=killall CONNECT_OVERRIDE=capture")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
 _assert_contains "plugin remote killall: keeps empty session handoff" "PLUGIN_SESSION=" "$remote_log"
 _assert_contains "plugin remote killall: passes killall args" "PLUGIN_ARGS=--killall" "$remote_log"
+
+_run_herdr_ds "$ds_cli" --mux herdr -l server1 -c capture
+_assert_exit "plugin remote: management alone cannot carry Herdr" 1 "$herdr_rc"
+_assert_eq "plugin remote: missing Herdr support prevents connection" '' "$(cat "$REMOTE_LOG")"
 
 # The bundled ET plugin hands the normalized ds arguments to the remote shell
 # through attach-next. ET itself only opens the persistent interactive transport.
@@ -8786,39 +8795,51 @@ _assert_exit "et remote session: handoff failure propagates" 1 "$rc"
 _assert_contains "et remote session: propagated failure stays actionable" \
   "failed to seed ET handoff state on server1" "$result"
 
-result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=session SESSION=dev CONNECT_OVERRIDE=et DS_SHARE_VIA=upterm DS_NO_ATTACH=1")
-remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et remote session: preserves session" "SSH_STDIN[0]=:dev" "$remote_log"
-_assert_contains "et remote session: preserves share modifier" "SSH_STDIN[1]=--share-via" "$remote_log"
-_assert_contains "et remote session: preserves share value" "SSH_STDIN[2]=upterm" "$remote_log"
-_assert_contains "et remote session: preserves no-attach modifier" "SSH_STDIN[3]=--no-attach" "$remote_log"
+# Each one-shot command must reach the peer now, even if an ET login never
+# follows. Let the mock execute any handoff writer in a fresh state directory.
+_assert_ssh_management() {
+  local label="$1" expected="$2" state log
+  shift 2
+  state=$(_tmpdir)
+  _run_herdr_ds MOCK_SSH_HANDOFF_STATE="$state" DS_SHELL_NAME=bash "$ds_cli" "$@"
+  log=$(cat "$REMOTE_LOG")
+  _assert_exit "$label: dispatch succeeds" 0 "$herdr_rc"
+  _assert_contains "$label: direct SSH login command" \
+    'SSH_ARGS=-t -- server1 NO_MUX=1 NO_TMUX=1 DS_SHELL_NAME=bash bash -lc' "$log"
+  # shellcheck disable=SC2016 # The mock records the %q-encoded remote command.
+  _assert_contains "$label: runs the requested peer command" 'exec\ \"\$remote_ds\"\ '"$expected" "$log"
+  _assert_file_missing "$label: no handoff" "$state/attach-next"
+  _assert_not_contains "$label: no ET connection" 'ET_ARGS=' "$log"
+}
 
-result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=list CONNECT_OVERRIDE=et")
-remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et remote list: seeds list action" "SSH_STDIN[0]=-l" "$remote_log"
+_assert_ssh_management 'et list' '-l' -c et -l server1
+_assert_ssh_management 'et kill by address' '-k\ :dev-work' -c et -k server1:dev-work
+_assert_ssh_management 'et kill literal' '-k\ --target\ dev\\\ work\\\*' -c et -k --target 'dev work*' server1
+_assert_ssh_management 'et killall' '--killall' -c et --killall server1
+_assert_ssh_management 'et detached share' ':dev\ --share-via\ upterm\ --no-attach' \
+  -c et server1:dev --share-via upterm --no-attach
+_assert_ssh_management 'et Herdr list' '--mux\ herdr\ -l' -c et --mux herdr -l server1
+_assert_ssh_management 'ssh list' '-l' -c ssh -l server1
+_assert_ssh_management 'autossh kill' '-k\ :dev' -c autossh -k server1:dev
 
-result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=kill SESSION=dev-work CONNECT_OVERRIDE=et")
-remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et remote kill: seeds kill action" "SSH_STDIN[0]=-k" "$remote_log"
-_assert_contains "et remote kill: preserves target" "SSH_STDIN[1]=:dev-work" "$remote_log"
+_run_herdr_ds MOCK_SSH_FAIL=1 "$ds_cli" -c et --killall server1
+_assert_exit "et killall: preserves SSH failure" 42 "$herdr_rc"
 
-result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=kill TARGET_LITERAL=1 SESSION='dev work*' CONNECT_OVERRIDE=et")
-remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et remote kill: keeps spaced target in one argument" \
-  "SSH_STDIN[2]=dev work*" "$remote_log"
+_run_herdr_ds "$ds_cli" -c et server1 --target $'dev\nwork'
+_assert_exit "et attach: rejects newline-delimited target" 2 "$herdr_rc"
+_assert_contains "et attach: explains newline rejection" \
+  "ET handoff arguments cannot contain newlines" "$herdr_output"
 
-result=$(_run_remote "HOST=server1 ACTION=kill TARGET_LITERAL=1 SESSION=\$'dev\\nwork' CONNECT_OVERRIDE=et")
-_assert_contains "et remote kill: rejects newline-delimited target" \
-  "ET handoff arguments cannot contain newlines" "$result"
-
-result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; HOST=server1 ACTION=killall CONNECT_OVERRIDE=et")
-remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et remote killall: seeds killall action" "SSH_STDIN[0]=--killall" "$remote_log"
-
-result=$(_run_remote "export MOCK_SSH_READ_STDIN=1; FORWARDS=(3011:3012); R_FORWARDS=(4011:4012); HOST=server1 ACTION=session SESSION=dev CONNECT_OVERRIDE=et")
-remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "et forward: preserves local forward" "ET_ARGS=--tunnel 3011:3012" "$remote_log"
-_assert_contains "et forward: preserves reverse forward" "--reversetunnel 4011:4012 server1" "$remote_log"
+et_state=$(_tmpdir)
+_run_herdr_ds DOTFILES_MUX=herdr MOCK_SSH_HANDOFF_STATE="$et_state" "$ds_cli" -c et server1:dev \
+  --share-via upterm -L 3011:3012 -R 4011:4012
+_assert_exit "et attach: dispatch succeeds" 0 "$herdr_rc"
+_assert_file_content "et attach: seeds the session and share arguments" \
+  $':dev\n--share-via\nupterm' "$et_state/attach-next"
+_assert_eq "et attach: preserves both forwards and the host" \
+  $'ET_ARG=--tunnel\nET_ARG=3011:3012\nET_ARG=--reversetunnel\nET_ARG=4011:4012\nET_ARG=server1' \
+  "$(grep '^ET_ARG=' "$REMOTE_LOG")"
+rm -f "$MOCK_BIN/herdr"
 
 # Test autossh connection method
 result=$(_run_remote "HOST=fileserver ACTION=session SESSION=ds \
