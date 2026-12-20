@@ -58,6 +58,7 @@ class NativeRemote(unittest.TestCase):
         return subprocess.run(
             [DS, *args],
             env={**self.env, **env},
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=6,
@@ -127,18 +128,14 @@ class NativeRemote(unittest.TestCase):
         self.assertIn("local machine", result.stderr)
         self.assertEqual(self.calls("ssh"), [])
 
-    def test_native_attach_does_not_drop_management_or_forwarding_options(self) -> None:
+    def test_native_attach_rejects_existing_only_and_forwarding_options(self) -> None:
         for extra, diagnostic in (
-            (("-l",), "only supports ordinary attach"),
-            (("-k", "host.example:work"), "only supports ordinary attach"),
             (("--target", "work"), "only supports ordinary attach"),
-            (("--target", "work", "--no-attach"), "only supports ordinary attach"),
             (("-L", "12222:22"), "uses OpenSSH config for forwards"),
             (("-R", "12222:22"), "uses OpenSSH config for forwards"),
         ):
             with self.subTest(extra=extra):
-                attach = ATTACH if extra[0] != "-k" else (*ATTACH[:2], *ATTACH[3:])
-                result = self.pty_ds(*attach, *extra)
+                result = self.pty_ds(*ATTACH, *extra)
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 1, output)
                 self.assertIn(diagnostic, output)
@@ -161,15 +158,28 @@ class NativeRemote(unittest.TestCase):
         self.assertEqual(self.calls("herdr"), [])
         self.assertEqual(self.calls("ssh"), [])
 
-    def test_host_profile_explains_management_override_before_mux_selection(
-        self,
-    ) -> None:
+    def test_host_profile_uses_ssh_and_default_mux_for_management(self) -> None:
         (self.config / "connect.conf").write_text("studio.example herdr-remote\n")
         result = self.ds("-l", "studio.example", DOTFILES_MUX="herdr")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("-c ssh", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("herdr"), [])
-        self.assertEqual(self.calls("ssh"), [])
+        self.assertEqual(self.calls("ssh")[:3], ["-t", "--", "studio.example"])
+        self.assertNotIn("herdr", self.calls("ssh")[-1])
+
+    def test_explicit_herdr_management_uses_remote_ds_over_ssh(self) -> None:
+        for args, expected in (
+            (("-k", "host.example:work"), r"--mux\ herdr\ -k\ :work"),
+            (
+                ("--target", "work", "--no-attach", "host.example"),
+                r"--mux\ herdr\ --target\ work\ --no-attach",
+            ),
+        ):
+            with self.subTest(args=args):
+                result = self.ds("--mux", "herdr", "-c", "herdr-remote", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls("herdr"), [])
+                self.assertEqual(self.calls("ssh")[:3], ["-t", "--", "host.example"])
+                self.assertIn(expected, self.calls("ssh")[-1])
 
     def test_existing_et_forward_uses_version_independent_long_flags(self) -> None:
         result = self.ds(

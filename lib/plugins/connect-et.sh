@@ -5,7 +5,7 @@ _connect_et() {
   shift 5
   local -a args=("$@")
   # Seed attach-next so the shell snippet (ds init bash) execs into the
-  # requested ds action when the ET connection opens an interactive shell.
+  # requested session when the ET connection opens an interactive shell.
   # Logins with NO_MUX=1 (or NO_TMUX=1) or a queued command, and shells
   # inside tmux, leave it for a later login; the snippet drops it after a
   # few minutes.

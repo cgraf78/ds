@@ -144,8 +144,6 @@ SSH, autossh, ET, and any [connect plugin](#connect-methods) that declares
 Herdr support. With only the preference set, a host whose connect method
 does not declare it keeps attaching to tmux; an explicit `--mux herdr`
 fails instead.
-For a Herdr one-shot operation such as listing or stopping, an autossh host
-uses plain SSH so a dropped connection cannot replay the operation.
 When the host already selects ET, `ds myhost` uses it without `-c et`.
 ET uses the same shell-startup handoff as tmux, including the same
 requirements for the remote shell described below. The separate
@@ -168,7 +166,12 @@ connection that exits on detach, reconnect with `ds --mux herdr HOST:NAME`.
 `--no-attach` remain tmux-only. Herdr session commands do not silently fall
 back to tmux. `ds init` is shared, and `ds resurrect` stays a tmux hook.
 
-Ordinary remote commands (such as `ds myhost`) need `ds` installed on the remote host:
+Remote `-l`, `-k`, `--killall`, and `--no-attach` run the peer's `ds` directly
+over SSH by default. This keeps a later login from picking up a management
+command and prevents autossh from replaying it after a disconnect. Only
+interactive attaches use the configured transport's login handoff.
+
+Ordinary remote attaches (such as `ds myhost`) need `ds` installed on the remote host:
 
 - With `ssh` (the default) or `autossh`, `ds` runs the remote `ds` through a
   login shell. If that shell cannot find it, the command exits 127 with
@@ -205,11 +208,11 @@ manages that installation. This mode uses local
 Herdr keybindings and OpenSSH configuration, and it does not need remote
 `ds` or shell auto-attach. It supports ordinary create-or-attach from a
 local terminal only.
-Use ordinary SSH or ET for management, `--target`, or ds's `-L` and `-R`
-options. Pass the SSH alias as the host. Select the method with
-`-c herdr-remote` or a `connect*.conf` entry for that alias. If a host
-profile defaults to this mode, use `ds --mux herdr -l workstation -c ssh`
-to list its Herdr sessions without attaching.
+Use ordinary SSH or ET to attach with `--target`, `-L`, or `-R`.
+Pass the SSH alias as the host. Select the method with `-c herdr-remote`
+or a `connect*.conf` entry for that alias. Management still uses SSH and
+requires remote `ds`. For example, `ds --mux herdr -l workstation` lists
+Herdr sessions even when the host defaults to `herdr-remote`.
 
 #### Carry the native connection over ET
 
@@ -533,12 +536,20 @@ with a capability function:
 _connect_mymethod_supports() { [[ "$1" == herdr ]]; }
 ```
 
-Without it, an explicit `--mux herdr` for that method fails before
+Without it, an explicit `--mux herdr` attach for that method fails before
 connecting, and the `DOTFILES_MUX=herdr` preference attaches to tmux.
 `ds` checks this by loading the plugin once more in a subshell, so keep its
 top-level code to definitions. The `autossh` and `et` names need no
 declaration, including a user plugin that replaces the bundled one, so a
 replacement must pass the arguments through as well.
+
+By default, management uses the host name directly as an SSH destination.
+If a plugin needs its own route to the peer, it can return success for
+`_connect_<method>_supports management` to handle these commands itself.
+It must run the command once, return its status, and never queue it for
+a later login. Handling Herdr management requires both capabilities.
+Return 1 for unsupported features, including unknown names. Other nonzero
+statuses from the management check abort the command before connecting.
 
 | Method | Description |
 |---|---|
@@ -551,8 +562,7 @@ replacement must pass the arguments through as well.
 When `termnav` is on `PATH`, tmux attachment through the built-in `ssh`
 method uses `termnav ssh` to preserve navigation back through the connection.
 Without Termnav, or for management and `--no-attach`, the built-in method uses
-ordinary SSH. The `autossh` and `et` plugins use their own transports, except
-for the [one-shot Herdr operations](#herdr-tui) described above.
+ordinary SSH.
 
 ## Sharing
 

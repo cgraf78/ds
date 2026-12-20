@@ -94,10 +94,8 @@ and connect plugins that declare Herdr support, and need a ds version that
 supports this option on both ends.
 The optional
 .B herdr-remote
-connection method instead runs the Herdr client locally and does not need remote ds.
-ET uses the same remote shell startup handoff as tmux.
-For one-shot Herdr operations, an autossh host uses plain SSH so the remote
-command is not replayed after a connection failure.
+connection method runs the Herdr client locally for attaches without requiring remote ds.
+ET attaches use the same remote shell startup handoff as tmux.
 Herdr commands that inspect the session inventory or verify the current pane require
 .B jq
 on the session host.
@@ -137,14 +135,25 @@ sharing option.
 .TP
 .BI -c ", --connect " method
 Override the connection method selected for a remote host.
+Remote
+.BR -l ,
+.BR -k ,
+.BR --killall ,
+and
+.B --no-attach
+run the remote ds directly over SSH by default, including on hosts configured
+for autossh, ET or herdr-remote. This avoids replay after a disconnect or
+on a later login.
 With Herdr selected,
 .B herdr-remote
 runs Herdr's native remote client on the calling machine. It needs a local
 terminal and compatible Herdr versions on both ends. It uses the OpenSSH
 alias and local Herdr settings, preserving the remote session name.
-It supports create-or-attach only. Use ordinary SSH or ET for
+It supports create-or-attach only. Use ordinary SSH or ET to attach with
 .BR --target ,
-management and ds port forwards.
+.BR -L ,
+or
+.BR -R .
 .TP
 .BI -L ", --forward " local:remote
 Add an SSH local port forward for a remote session.
@@ -192,6 +201,11 @@ in that command's environment, declares remote Herdr support by defining
 .B _connect_<method>_supports
 to return success for
 .BR herdr .
+A plugin that needs its own route for management can also return success for
+.BR management .
+It must run the command once, return its status and never queue it for a later login.
+Return 1 for unsupported features. Other nonzero results from the management
+check abort the command.
 .TP
 .I share-<backend>.sh
 User share backend plugins.

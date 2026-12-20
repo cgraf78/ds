@@ -3029,8 +3029,8 @@ _remote_ds_command() {
 _remote_herdr() {
   # Native remote attach can create a session. Do not silently weaken
   # existing-only operations or translate ds port flags into SSH config.
-  if [[ "$ACTION" != session || "$TARGET_LITERAL" == 1 || "$DS_NO_ATTACH" == 1 ]]; then
-    printf 'ds: herdr-remote only supports ordinary attach; use -c ssh or -c et for management or --target\n' >&2
+  if [[ "$TARGET_LITERAL" == 1 ]]; then
+    printf 'ds: herdr-remote only supports ordinary attach; use -c ssh or -c et for --target\n' >&2
     return 1
   fi
   if [[ "$MUX" != herdr ]]; then
@@ -3092,10 +3092,53 @@ _host_carries_herdr() {
   _connect_carries_herdr "${CONNECT_OVERRIDE:-$CONNECT}"
 }
 
+# A reconnect can replay a command, and a failed login can leave a handoff
+# for a later shell. Only a plugin that explicitly handles one-shot commands
+# may replace direct SSH. Probe in a subshell so plugin state stays local.
+_management_method() {
+  local method="$1" plugin="$2"
+  if [[ -n "$plugin" ]]; then
+    # A trailing false can follow valid declarations. A syntax error or
+    # missing entry point must never redirect a kill to the raw SSH alias.
+    # shellcheck source=/dev/null
+    . "$plugin" >/dev/null || [[ $? == 1 ]] || return 1
+    declare -F "_connect_$method" >/dev/null || return 1
+    if declare -F "_connect_${method}_supports" >/dev/null; then
+      if "_connect_${method}_supports" management >/dev/null; then
+        printf '%s\n' "$method"
+        return
+      else
+        [[ $? == 1 ]] || return 1
+      fi
+    fi
+  fi
+  printf '%s\n' ssh
+}
+
 _remote() {
   lookup_host "$HOST"
   [[ -n "$CONNECT_OVERRIDE" ]] && CONNECT="$CONNECT_OVERRIDE"
-  if [[ "$CONNECT" == herdr-remote ]]; then
+  local plugin="" method
+  case "$CONNECT" in
+    -)
+      echo "ds: host '$HOST' is local-only (no remote connections)" >&2
+      exit 1
+      ;;
+    ssh | herdr-remote) ;;
+    *)
+      plugin=$(_find_plugin "connect-${CONNECT}.sh") || {
+        echo "ds: unknown connect method '$CONNECT' (no plugin found)" >&2
+        exit 1
+      }
+      ;;
+  esac
+  if [[ "$ACTION" != session || "$DS_NO_ATTACH" == 1 ]]; then
+    if ! method=$(_management_method "$CONNECT" "$plugin" </dev/null) || [[ -z "$method" ]]; then
+      printf 'ds: cannot determine management support for connect method %s\n' "$CONNECT" >&2
+      return 1
+    fi
+    CONNECT="$method"
+  elif [[ "$CONNECT" == herdr-remote ]]; then
     _remote_herdr
     return
   fi
@@ -3104,13 +3147,6 @@ _remote() {
   if [[ "$MUX" == herdr ]] && ! _connect_carries_herdr "$CONNECT"; then
     printf 'ds: connect method %s does not support remote Herdr; use ssh, autossh, et, or a plugin that supports herdr\n' "$CONNECT" >&2
     exit 1
-  fi
-  if [[ "$MUX" == herdr ]]; then
-    # autossh may replay a command after losing the connection. Keep it for
-    # interactive attachment, but execute one-shot operations just once.
-    if [[ "$CONNECT" == autossh && ("$ACTION" != session || "$DS_NO_ATTACH" == 1) ]]; then
-      CONNECT=ssh
-    fi
   fi
 
   # Build the remote ds command args.
@@ -3188,10 +3224,6 @@ _remote() {
   export DS_R_FORWARDS="${R_FORWARDS[*]+${R_FORWARDS[*]}}"
 
   case "$CONNECT" in
-    -)
-      echo "ds: host '$HOST' is local-only (no remote connections)" >&2
-      exit 1
-      ;;
     ssh)
       local -a ssh_cmd=(ssh)
       # Scripts do not inherit the interactive shell's `ssh` wrapper. Opt in
@@ -3204,11 +3236,6 @@ _remote() {
       exec "${ssh_cmd[@]}" -t "${ssh_fwd[@]+"${ssh_fwd[@]}"}" -- "$HOST" "$remote_cmd"
       ;;
     *)
-      local plugin
-      plugin=$(_find_plugin "connect-${CONNECT}.sh") || {
-        echo "ds: unknown connect method '$CONNECT' (no plugin found)" >&2
-        exit 1
-      }
       # shellcheck source=/dev/null
       . "$plugin"
       # The first five arguments are the stable plugin contract. Structured
