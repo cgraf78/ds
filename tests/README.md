@@ -1,10 +1,30 @@
 # Tests
 
-`tests/ds-test` covers the local behavior of the `ds` command and plugins.
+Run `bash tests/ds-ci` for the full local suite or `bash tests/ds-test` for
+the CLI and plugin tests. The CI matrix uses the same runner, with ShellCheck
+delegated to the inventory job.
+
+## CLI and plugin suites
+
+`tests/ds-test` sources `tests/ds/setup.sh` once, then runs these suites in
+one Bash process. Use the runner so the temporary home, mocks, assertion
+counts and cleanup traps stay together. Each file is linted separately.
+
+| File under `tests/ds/` | Coverage |
+| --- | --- |
+| `cleanup.sh` | Test harness cleanup, process identity and temporary files |
+| `profiles.sh` | Discovery, host lookup, profiles, examples and target resolution |
+| `share.sh` | Upterm sharing, host keys, locks and expiry |
+| `snapshots.sh` | Trust snapshots and process lifecycle, sourced by `share.sh` with its OpenSSH fixture |
+| `sessions.sh` | Session creation, attachment, restore, list and kill |
+| `cli-remote.sh` | CLI parsing, shell integration, interactive logins, Herdr and transports |
+| `install-ci.sh` | Installer contracts, workflow text and the shared Actions lock |
+| `robustness.sh` | Input edge cases, private tmux, performance and restore behavior |
+
+## Other suites
+
 `tests/install-test` runs the direct-checkout and piped managed-checkout
 installer paths on every supported CI runtime, including Termux.
-`tests/ds-ci` is the CI entrypoint and should stay safe on minimal runners where
-optional remote/session tools may be absent.
 
 `tests/agent-link-test` covers `ds agent-link` with real `ssh-agent`
 processes, a socket that accepts and never answers, the emitted `ds init`
@@ -25,6 +45,7 @@ Installer coverage verifies the persistent-checkout contract: exact command
 and manpage link targets, idempotent retargeting, custom `BIN_DIR`/`MAN_DIR`,
 complete source and destination preflight, and checkout-owned bundled plugins.
 
-Use `tests/test-helpers.sh` for shared fixture setup. Keep tests deterministic by
+Use `tests/test-helpers.sh` for the common test harness and `tests/ds/setup.sh`
+for shared CLI fixtures. Keep tests deterministic by
 using temporary homes, explicit config files, and fake helper commands instead
 of depending on the developer's active tmux or SSH environment.

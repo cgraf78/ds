@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Start an interactive shell on a fresh pty whose input was queued first.
 
-ds-test uses this to check how the `ds init` auto-attach probe treats
+The ds-test suite in ds/cli-remote.sh checks how the `ds init` auto-attach probe treats
 typeahead that is already in the terminal when the shell starts. The input
 is written to the pty master before the shell is forked, so there is no race
 against shell startup (unlike `script` or `pty.fork()` followed by a write).

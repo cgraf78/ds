@@ -11,5 +11,6 @@ sharing, or profile-specific setup.
 - Prefer small functions that `bin/ds` can compose instead of monolithic hooks.
 - Add example config when a plugin needs non-obvious wiring.
 
-Every plugin change should have either a focused unit case in `tests/ds-test` or
-coverage through the CI smoke path when the behavior depends on external tools.
+Add focused plugin cases to the appropriate [suite in `tests/ds/`](../../tests/README.md)
+and run them with `bash tests/ds-test`. Use CI smoke coverage for behavior
+that depends on external tools.

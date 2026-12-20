@@ -69,9 +69,13 @@ Hook and background modes stay silent and exit 0.
 
 ## Testing
 
-- Local: `bash tests/ds-ci`. It runs ShellCheck over the `program` rows
-  of `.github/shellcheck-files.txt` unconditionally (fails without
-  `shellcheck`), then `tests/install-test`, `tests/ds-test`, and `tests/agent-link-test`.
+- Run `bash tests/ds-ci` locally. It runs ShellCheck over the `program`
+  rows of `.github/shellcheck-files.txt`, then `tests/install-test`,
+  `tests/ds-test`, `tests/agent-link-test` and the available Python tests.
+- Run `bash tests/ds-test` for the CLI and plugin suites. The runner sources
+  the files in `tests/ds/` in order and reports one total. See
+  [the suite map](tests/README.md) before adding cases. Register new suites
+  in the runner and as separate `program` rows in the ShellCheck inventory.
 - CI: `DS_SKIP_SHELLCHECK=1 bash tests/ds-ci` on the full matrix, on
   every PR and push to `main`. The shared `tmux-pinned` profile supplies
   the executable required by the Linux and macOS runs.
@@ -82,15 +86,16 @@ Hook and background modes stay silent and exit 0.
   E2E uses Xvfb, a real clipboard and WezTerm, the Termnav paste action,
   and the managed Herdr build over private OpenSSH and ET processes. It
   covers both ET stdio and loopback forwarding after a forced disconnect.
-- `tests/ds-test` sources the checked-in `examples/`, so keep them valid.
+- `tests/ds/profiles.sh` sources the checked-in `examples/`, so keep them valid.
 
 ## Test isolation
 
-- `tests/ds-test` sets `HOME` to a temporary `TEST_HOME`, unsets
+- `tests/ds/setup.sh` sets `HOME` to a temporary `TEST_HOME`, unsets
   `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, sources `bin/ds` with
   `DS_SOURCED=1`, and mocks `tmux` and `upterm`. Never depend on a live
-  tmux or SSH setup.
-- One block starts a real tmux when tmux is on `PATH`: a
+  tmux or SSH setup. Keep shared fixtures in this file. Run the suites
+  through `tests/ds-test` so they share the cleanup traps and process ledger.
+- `tests/ds/robustness.sh` starts a real tmux when tmux is on `PATH`. A
   shim pins it to a unique `-L ds-test-robust-$$ -f /dev/null` server
   with `TMUX` cleared and kills that server afterwards. New real-tmux
   tests must do the same (or use `-S <tmpdir>/sock`), never the default.
@@ -111,7 +116,7 @@ Hook and background modes stay silent and exit 0.
   `.github/cgraf78-actions.lock`.
 - `.github/cgraf78-actions.lock` and every `uses: cgraf78/actions/...@sha`
   move together, only via `consumer-ci/sync.sh`.
-- `tests/ds-test` pins workflow text (`test.yml`, `_shell-required.yml`,
+- `tests/ds/install-ci.sh` pins workflow text (`test.yml`, `_shell-required.yml`,
   the `actions-sync` job, `retry-infrastructure.yml`,
   `dependabot-automerge.yml`) and the lock SHA; edit it together with them.
 - `retry-infrastructure.yml` keys on the workflow name `Tests`; don't rename it.
