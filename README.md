@@ -95,10 +95,16 @@ a host alias named `init` or `resurrect` without invoking the hook.
 Choose one operation per invocation.
 
 This replaces the old host marker and bare local session syntax. Update
-scripts that pass a named local session to use `:SESSION`. Update both
-ends before using SSH, autossh, or ET to run `ds` remotely. An older
+scripts that pass a named local session to use `:SESSION`. An older
 client sends an unqualified session name that a newer peer treats as a
-hostname. Reload the shell integration in open shells after updating.
+hostname, so update a client before it reaches newer peers. A current
+client still reaches a peer that predates this syntax (one that cannot
+update, such as an offline host) over SSH and autossh: the remote command
+asks the peer's own parser and sends it the old bare session name.
+`--target` and an explicit `--mux herdr` need a peer that supports them
+and fail with an update message otherwise. ET attach and plugins that run
+the peer `ds` from the trailing arguments still need both ends updated.
+Reload the shell integration in open shells after updating.
 
 Listing and single-session operations work with sessions created directly by
 tmux as well as sessions created by `ds`. Addresses like `:dev` and
@@ -524,7 +530,9 @@ configuration directory (or bundled in `lib/plugins/`), defining
 `ds` calls `_connect_<method> HOST REMOTE_CMD SESSION ACTION ARGS
 ARG...`. `REMOTE_CMD` is a shell command that runs the peer `ds`, and the
 trailing words are that `ds` invocation's arguments, one per parameter
-(`ARGS` joins them with spaces for older plugins). A plugin that runs the
+(`ARGS` joins them with spaces for older plugins). Only `REMOTE_CMD`
+carries the fallback for peers that predate host-first addresses; the
+trailing arguments are always the current syntax. A plugin that runs the
 peer `ds` with those arguments itself must also set `DOTFILES_MUX=tmux` in
 that `ds` command's environment, as `REMOTE_CMD` does. The arguments name
 Herdr explicitly when it is selected, and otherwise the peer's own

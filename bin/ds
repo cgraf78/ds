@@ -88,6 +88,9 @@ AGENT_LINK_ARGS=()
 PROFILE=""
 SESSION=""
 MUX=""
+# 1 when _resolve_mux chose Herdr from the DOTFILES_MUX preference for a
+# remote attach, rather than an explicit --mux.
+MUX_FROM_PREFERENCE=0
 TARGET_LITERAL=0
 CONNECT_OVERRIDE=""
 HOST=""
@@ -1879,6 +1882,7 @@ _resolve_mux() {
     if [[ "$ACTION" == session && "$DS_NO_ATTACH" != 1 && -z "$DS_SHARE_VIA" &&
       ${DOTFILES_MUX:-} == herdr ]] && _host_carries_herdr; then
       MUX=herdr
+      MUX_FROM_PREFERENCE=1
     fi
   elif _prefer_herdr; then
     MUX=herdr
@@ -3017,13 +3021,53 @@ INIT_EOF
 
 # --- Remote dispatch ---
 
+# Peer argv for a ds that predates host-first addresses (a81d746), and the
+# options that request needs the peer to support. _remote sets both just
+# before building its command; empty means no compatibility branch.
+_DS_PEER_LEGACY_ARGS=()
+_DS_PEER_LEGACY_NEEDS=()
+
+# Print the remote login-shell command that runs the peer's ds with argv $@.
+#
+# Compatibility with peers older than host-first addresses: such a peer reads
+# a bare word as a session and rejects `:NAME`, while a current peer reads a
+# bare word as a host. No single argv works for both, and a peer that cannot
+# update (an offline host shdeps cannot reach) keeps the old parser. So when
+# _remote supplied a legacy argv, the command first asks the peer's own parser:
+# `ds @x -h` exits 0 and prints the frozen usage line `ds [session] [@host]`
+# on every release before a81d746, and fails without usage on every release
+# since (the host-first parser rejects a leading `@`). Both conditions must
+# hold, so a broken or
+# stub ds stays on the current argv; misrouting the other way would turn a
+# session name into a host. The probe only parses and prints usage. Options
+# the old parser may lack are probed the same way, each from its own release
+# (`--target` 6a8f376, `--mux` 6f65276), and refused with exit 1 so autossh
+# stops retrying. The command stays on one line: `%q` turns newlines into
+# `$'...'`, which a POSIX login shell rejects. Remove this branch once no
+# peer older than a81d746 (2026-12-06) remains.
 _remote_ds_command() {
-  local args_q
+  local args_q legacy_q need need_q guards=""
   printf -v args_q '%q ' "$@"
   # shellcheck disable=SC2016 # These variables expand in the remote login shell.
   printf '%s' \
     'remote_ds=$(command -v ds 2>/dev/null) && [ -x "$remote_ds" ] || { printf "%s\n" "ds: not found on remote PATH" >&2; exit 127; }; ' \
-    "export DOTFILES_MUX=tmux; exec \"\$remote_ds\" ${args_q}"
+    'export DOTFILES_MUX=tmux; '
+  if ((${#_DS_PEER_LEGACY_ARGS[@]})); then
+    printf -v legacy_q '%q ' "${_DS_PEER_LEGACY_ARGS[@]}"
+    for need in "${_DS_PEER_LEGACY_NEEDS[@]}"; do
+      case "$need" in
+        --target) need_q='--target x -h' ;;
+        --mux) need_q='--mux tmux -h' ;;
+        *) continue ;;
+      esac
+      guards+="\"\$remote_ds\" ${need_q} </dev/null >/dev/null 2>&1 || { printf \"%s\\n\" \"ds: the ds on this host predates ${need}; update it there\" >&2; exit 1; }; "
+    done
+    # shellcheck disable=SC2016 # These variables expand in the remote login shell.
+    printf '%s' \
+      'if ds_usage=$("$remote_ds" @x -h </dev/null 2>/dev/null) && case $ds_usage in *"ds [session] [@host]"*) true ;; *) false ;; esac; then ' \
+      "${guards}exec \"\$remote_ds\" ${legacy_q}; fi; "
+  fi
+  printf '%s' "exec \"\$remote_ds\" ${args_q}"
 }
 
 _remote_herdr() {
@@ -3149,43 +3193,78 @@ _remote() {
     exit 1
   fi
 
-  # Build the remote ds command args.
-  local args=()
+  # Build the remote ds command args. `legacy` is the same request for a peer
+  # that predates host-first addresses (see _remote_ds_command): only the
+  # session operand this code constructs differs, never a user-supplied value.
+  local args=() legacy=() peer_needs=()
   local plugin_session="$SESSION"
   local remote_session="$SESSION"
 
   # The ET login hook prepends its tmux default. Carry the resolved Herdr
   # choice in argv so both transports reach the same backend on the peer.
-  [[ "$MUX" != herdr ]] || args+=(--mux herdr)
+  if [[ "$MUX" == herdr ]]; then
+    args+=(--mux herdr)
+    # A preference is not a request for a particular host: a legacy peer
+    # keeps the tmux attach it always had. Only an explicit --mux herdr
+    # needs a peer that supports it.
+    if [[ "$MUX_FROM_PREFERENCE" != 1 ]]; then
+      legacy+=(--mux herdr)
+      peer_needs+=(--mux)
+    fi
+  fi
   case "$ACTION" in
     list)
       args+=("-l")
+      legacy+=("-l")
       ;;
     kill)
       args+=("-k")
+      legacy+=("-k")
       if [[ "$TARGET_LITERAL" == 1 ]]; then
         args+=(--target "$SESSION")
+        legacy+=(--target "$SESSION")
+        peer_needs+=(--target)
       else
         args+=(":$SESSION")
+        [[ -z "$SESSION" ]] || legacy+=("$SESSION")
       fi
       ;;
     killall)
       args+=("--killall")
+      legacy+=("--killall")
       ;;
     session)
       if [[ "$TARGET_LITERAL" == 1 ]]; then
         args+=(--target "$SESSION")
+        legacy+=(--target "$SESSION")
+        peer_needs+=(--target)
       else
         remote_session="${SESSION:-ds}"
         # The connection already establishes the host. Do not send a bare
         # name, which the remote parser would interpret as another host.
         args+=(":$remote_session")
+        legacy+=("$remote_session")
       fi
       plugin_session="$remote_session"
-      [[ -n "${DS_SHARE_VIA:-}" ]] && args+=("--share-via" "$DS_SHARE_VIA")
-      [[ "$DS_NO_ATTACH" == "1" ]] && args+=("--no-attach")
+      if [[ -n "${DS_SHARE_VIA:-}" ]]; then
+        args+=("--share-via" "$DS_SHARE_VIA")
+        legacy+=("--share-via" "$DS_SHARE_VIA")
+      fi
+      if [[ "$DS_NO_ATTACH" == "1" ]]; then
+        args+=("--no-attach")
+        legacy+=("--no-attach")
+      fi
       ;;
   esac
+  # A request both parsers read alike (list, killall) needs no probe.
+  local args_q legacy_q
+  printf -v args_q '%q ' "${args[@]}"
+  printf -v legacy_q '%q ' "${legacy[@]}"
+  if [[ "$args_q" == "$legacy_q" && ${#peer_needs[@]} -eq 0 ]]; then
+    legacy=()
+  fi
+  _DS_PEER_LEGACY_ARGS=("${legacy[@]}")
+  _DS_PEER_LEGACY_NEEDS=("${peer_needs[@]}")
 
   # Prefer the invoking shell on the remote side, but fall back to bash
   # when that shell is unavailable there.

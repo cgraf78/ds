@@ -1610,6 +1610,170 @@ _assert_exit "ssh remote payload: missing ds exits 127" 127 "$remote_missing_rc"
 _assert_contains "ssh remote payload: missing ds is actionable" \
   "ds: not found on remote PATH" "$remote_missing_output"
 
+# A peer older than host-first addresses (a81d746) reads a bare word as a
+# session and rejects `:NAME`; a current peer reads a bare word as a host.
+# The payload asks the peer's own parser (`ds @x -h`) and sends the matching
+# argv. Stubs model each generation: `old` predates --target and --mux,
+# `mid` is the 2026-11-29..12-06 window that has both, `modern` rejects a
+# leading `@`, and `recorder` exits 0 with no usage, like the stub above.
+compat_bin=$(_tmpdir)
+compat_log=$(_tmpdir)/peer.log
+_write_compat_peer() {
+  cat >"$compat_bin/ds" <<EOF
+#!/bin/sh
+kind=$1
+case "\$kind:\$*" in
+  old:@x\ -h | mid:@x\ -h)
+    echo 'usage: ds [session] [@host] [options]'
+    exit 0
+    ;;
+  old:--target\ x\ -h | old:--mux\ tmux\ -h) exit 1 ;;
+  mid:--target\ x\ -h | mid:--mux\ tmux\ -h) exit 0 ;;
+  modern:@x\ -h)
+    echo "ds: unknown option: @x" >&2
+    exit 1
+    ;;
+  modern:--target\ x\ -h | modern:--mux\ tmux\ -h) exit 0 ;;
+esac
+printf '%s\n' "\$*" >"$compat_log"
+EOF
+  chmod +x "$compat_bin/ds"
+}
+_compat_payload() { # legacy-argv needs -- modern-argv
+  local -a legacy=() needs=()
+  while [[ "$1" != -- ]]; do
+    case "$1" in
+      need=*) needs+=("${1#need=}") ;;
+      *) legacy+=("$1") ;;
+    esac
+    shift
+  done
+  shift
+  _DS_PEER_LEGACY_ARGS=("${legacy[@]}")
+  _DS_PEER_LEGACY_NEEDS=("${needs[@]}")
+  _remote_ds_command "$@"
+  _DS_PEER_LEGACY_ARGS=()
+  _DS_PEER_LEGACY_NEEDS=()
+}
+# Run payload $2 for stub kind $1 under every available login-shell family
+# and assert the argv the peer received (or the refusal for `refused`).
+_assert_compat_peer() {
+  local kind="$1" payload="$2" expected="$3" label="$4" sh output rc
+  local -a shells=("$BASH -c")
+  command -v zsh >/dev/null 2>&1 && shells+=("zsh -f -c")
+  _write_compat_peer "$kind"
+  for sh in "${shells[@]}"; do
+    rm -f "$compat_log"
+    rc=0
+    # stdin is a live pipe: a probe that read it would consume this line.
+    output=$(printf 'stdin-sentinel\n' | PATH="$compat_bin:/usr/bin:/bin" $sh "$payload" 2>&1) || rc=$?
+    if [[ "$expected" == refused ]]; then
+      _assert_exit "peer compat ($label, ${sh%% *}): refusal exits 1" 1 "$rc"
+      _assert_contains "peer compat ($label, ${sh%% *}): refusal names the update" \
+        "predates" "$output"
+      _assert_file_missing "peer compat ($label, ${sh%% *}): refused request never runs" "$compat_log"
+    else
+      _assert_exit "peer compat ($label, ${sh%% *}): exits 0" 0 "$rc"
+      _assert_eq "peer compat ($label, ${sh%% *}): peer argv" "$expected" "$(cat "$compat_log" 2>/dev/null)"
+    fi
+  done
+}
+
+attach_payload=$(_compat_payload ds2 -- :ds2)
+_assert_not_contains "peer compat: payload is one line for POSIX login shells" \
+  "$'" "$(printf '%q' "$attach_payload")"
+_assert_compat_peer old "$attach_payload" "ds2" "old peer attach gets a bare session"
+_assert_compat_peer mid "$attach_payload" "ds2" "mid peer attach gets a bare session"
+_assert_compat_peer modern "$attach_payload" ":ds2" "modern peer attach keeps :NAME"
+_assert_compat_peer recorder "$attach_payload" ":ds2" "usage-less peer stays modern"
+kill_payload=$(_compat_payload -k 'dev work' -- -k ':dev work')
+_assert_compat_peer old "$kill_payload" "-k dev work" "old peer kill gets a bare session"
+_assert_compat_peer modern "$kill_payload" "-k :dev work" "modern peer kill keeps :NAME"
+target_payload=$(_compat_payload need=--target --target x -- --target x)
+_assert_compat_peer old "$target_payload" refused "old peer refuses --target"
+_assert_compat_peer mid "$target_payload" "--target x" "mid peer passes --target"
+_assert_compat_peer modern "$target_payload" "--target x" "modern peer passes --target"
+mux_payload=$(_compat_payload need=--mux --mux herdr :x -- --mux herdr :x)
+_assert_compat_peer old "$mux_payload" refused "old peer refuses --mux"
+_assert_compat_peer mid "$mux_payload" "--mux herdr :x" "mid peer passes --mux"
+_assert_eq "peer compat: no legacy argv keeps the probe out" \
+  "" "$(_remote_ds_command -l | grep -F '@x' || true)"
+
+# The current parser is what the probe relies on: it must reject a leading
+# `@` without printing usage, and accept the options the guards probe.
+# Run the real CLI, not the sourced library (setup exports DS_SOURCED=1).
+compat_home=$(_tmpdir)
+_compat_cli() {
+  env -u DS_SOURCED -u TMUX -u TMUX_PANE HOME="$compat_home" DS_STATE_DIR="$compat_home/state" \
+    "$BASH" "$ds_cli" "$@" </dev/null
+}
+compat_rc=0
+compat_out=$(_compat_cli @x -h 2>/dev/null) || compat_rc=$?
+_assert_eq "peer compat: current ds rejects a leading @" 1 "$compat_rc"
+_assert_not_contains "peer compat: current ds prints no @host usage for @x" "@host" "$compat_out"
+compat_rc=0
+compat_out=$(_compat_cli -h 2>/dev/null) || compat_rc=$?
+_assert_exit "peer compat: control, current ds prints usage for -h" 0 "$compat_rc"
+for compat_probe in '--target x -h' '--mux tmux -h'; do
+  compat_rc=0
+  # shellcheck disable=SC2086 # Each probe is a fixed argv.
+  _compat_cli $compat_probe >/dev/null 2>&1 || compat_rc=$?
+  _assert_exit "peer compat: current ds accepts $compat_probe" 0 "$compat_rc"
+done
+
+# _remote builds the legacy argv from the operand it constructs.
+result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+# shellcheck disable=SC2016 # The assertions check remote-shell source text.
+_assert_contains "peer compat: attach sends a bare legacy session" 'exec\ \"\$remote_ds\"\ dev\ \;' "$remote_log"
+# shellcheck disable=SC2016
+_assert_contains "peer compat: attach keeps the modern operand" 'exec\ \"\$remote_ds\"\ :dev' "$remote_log"
+result=$(_run_remote "HOST=server1 ACTION=kill SESSION=dev-work CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+# shellcheck disable=SC2016
+_assert_contains "peer compat: kill sends a bare legacy session" 'exec\ \"\$remote_ds\"\ -k\ dev-work\ \;' "$remote_log"
+result=$(_run_remote "HOST=server1 ACTION=list CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+_assert_not_contains "peer compat: list needs no probe" '@x' "$remote_log"
+result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev TARGET_LITERAL=1 CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+_assert_contains "peer compat: --target is guarded on legacy peers" 'predates\ --target' "$remote_log"
+result=$(_run_remote "HOST=server1 ACTION=kill SESSION=dev TARGET_LITERAL=1 CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+_assert_contains "peer compat: kill --target is guarded on legacy peers" 'predates\ --target' "$remote_log"
+result=$(_run_remote "HOST=server1 ACTION=session CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+# shellcheck disable=SC2016
+_assert_contains "peer compat: an omitted session sends the legacy default" 'exec\ \"\$remote_ds\"\ ds\ \;' "$remote_log"
+result=$(_run_remote "HOST=server1 ACTION=killall CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+_assert_not_contains "peer compat: killall needs no probe" '@x' "$remote_log"
+# An explicit --mux herdr needs a peer that has --mux, even when the argv
+# is otherwise identical (list); a Herdr preference does not, and a legacy
+# peer keeps its tmux attach.
+result=$(_run_remote "HOST=server1 ACTION=list MUX=herdr CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+_assert_contains "peer compat: explicit --mux herdr list is guarded" 'predates\ --mux' "$remote_log"
+result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev MUX=herdr CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+_assert_contains "peer compat: explicit --mux herdr attach is guarded" 'predates\ --mux' "$remote_log"
+result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev MUX=herdr MUX_FROM_PREFERENCE=1 CONNECT_OVERRIDE=")
+remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
+_assert_not_contains "peer compat: a Herdr preference is not guarded" 'predates\ --mux' "$remote_log"
+# shellcheck disable=SC2016
+_assert_contains "peer compat: a Herdr preference sends a plain legacy attach" 'exec\ \"\$remote_ds\"\ dev\ \;' "$remote_log"
+# shellcheck disable=SC2016
+_assert_contains "peer compat: a Herdr preference keeps --mux herdr for current peers" 'exec\ \"\$remote_ds\"\ --mux\ herdr\ :dev' "$remote_log"
+# _resolve_mux records where a remote Herdr attach came from.
+compat_pref=$(DS_SOURCED=1 DOTFILES_MUX=herdr bash -c '
+  . "$1"; HOST=server1 ACTION=session MUX="" DS_NO_ATTACH=0 DS_SHARE_VIA=""
+  _resolve_mux; printf "%s %s" "$MUX" "$MUX_FROM_PREFERENCE"' _ "$ds_cli" 2>/dev/null)
+_assert_eq "peer compat: a remote Herdr preference is marked" "herdr 1" "$compat_pref"
+compat_pref=$(DS_SOURCED=1 DOTFILES_MUX=herdr bash -c '
+  . "$1"; HOST=server1 ACTION=session MUX=herdr DS_NO_ATTACH=0 DS_SHARE_VIA=""
+  _resolve_mux; printf "%s %s" "$MUX" "$MUX_FROM_PREFERENCE"' _ "$ds_cli" 2>/dev/null)
+_assert_eq "peer compat: an explicit --mux herdr is not a preference" "herdr 0" "$compat_pref"
+
 # Test remote prefers the invoking shell when available
 result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev \
     CONNECT_OVERRIDE= DS_SHELL_NAME=zsh")

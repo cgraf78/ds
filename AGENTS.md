@@ -66,6 +66,10 @@ Hook and background modes stay silent and exit 0.
   wait out a restore; that option name is a cross-repo contract.
 - `support/install-checkout.sh` must stay Bash 3.2-safe: it runs under
   macOS system Bash before checking that Bash 4+ is first on `PATH`.
+- The parser must keep rejecting `ds @x -h` without printing usage, and
+  accepting `--target x -h` and `--mux tmux -h`: `_remote_ds_command`
+  probes a peer that way to detect one older than host-first addresses
+  (a81d746). Remove that branch once no such peer remains.
 
 ## Testing
 
