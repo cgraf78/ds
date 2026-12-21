@@ -3205,8 +3205,10 @@ _remote() {
   if [[ "$MUX" == herdr ]]; then
     args+=(--mux herdr)
     # A preference is not a request for a particular host: a legacy peer
-    # keeps the tmux attach it always had. Only an explicit --mux herdr
-    # needs a peer that supports it.
+    # gets a plain (tmux) attach. That includes the short pre-a81d746
+    # window that already had --mux herdr; those peers used to reject the
+    # request outright. Only an explicit --mux herdr needs a peer that
+    # supports it.
     if [[ "$MUX_FROM_PREFERENCE" != 1 ]]; then
       legacy+=(--mux herdr)
       peer_needs+=(--mux)
