@@ -25,10 +25,12 @@ import tempfile
 import termios
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 
 from fixture_processes import descendants, protected, reap, stop, stop_tmux, supervise, wait_closed
+from fixture_tools import tool_path
 
 LOOPBACK = "127.0.0.1"
 DS = Path(__file__).resolve().parents[1] / "bin/ds"
@@ -133,7 +135,7 @@ class Fixture:
     def base_env(self):
         return {
             "HOME": str(self.home),
-            "PATH": f"{self.bin}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": self.path,
             "USER": self.user,
             "LOGNAME": self.user,
             "LANG": "C.UTF-8",
@@ -146,11 +148,17 @@ class Fixture:
             d.mkdir(parents=True, exist_ok=True)
         os.chmod(self.home / ".ssh", 0o700)
         (self.bin / "ds").symlink_to(DS)
-        # Tools that may live outside the fixture PATH (a per-user install).
-        for tool in ("bash", "herdr", "et", "etterminal", "etserver", "zsh"):
-            found = shutil.which(tool)
-            if found and not (self.bin / tool).exists():
-                (self.bin / tool).symlink_to(found)
+        self.tools = {
+            name: Path(found)
+            for name in ("bash", "herdr", "et", "etterminal", "etserver", "zsh")
+            if (found := shutil.which(name))
+        }
+        self.path = tool_path(self.bin, self.tools, "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        # ET launches ssh itself. HOME alone doesn't isolate OpenSSH, which
+        # also uses the account database to find config and identity files.
+        ssh = self.bin / "ssh"
+        ssh.write_text('#!/bin/sh\nexec /usr/bin/ssh -F /dev/null -o IdentityFile=none "$@"\n')
+        ssh.chmod(0o700)
         conf = self.root / "tmux.conf"
         conf.write_text(
             'set -g update-environment "SSH_AUTH_SOCK"\n'
@@ -217,13 +225,13 @@ class Fixture:
         port = free_port()
         login = self.root / "login"
         shell = os.environ.get("AGENT_LINK_E2E_SHELL", "zsh" if shutil.which("zsh") else "bash")
-        shell_path = shutil.which(shell)
+        shell_path = shlex.quote(shutil.which(shell, path=self.path))
         # Run the login shell with the fixture HOME and PATH; sshd keeps the
         # forwarded agent and connection variables it set.
         login.write_text(
             "#!/bin/sh\n"
             f"export HOME={self.home} TMPDIR={self.root / 'tmp'}\n"
-            f"export PATH={self.bin}:/usr/local/bin:/usr/bin:/bin\n"
+            f"export PATH={shlex.quote(self.path)}\n"
             "unset TMUX TMUX_PANE BASH_ENV ENV ZDOTDIR\n"
             'cd "$HOME" || exit 1\n'
             'if [ -n "$SSH_ORIGINAL_COMMAND" ]; then exec /bin/sh -c "$SSH_ORIGINAL_COMMAND"; fi\n'
@@ -254,8 +262,6 @@ class Fixture:
     def ssh_argv(self, agent, *extra):
         return [
             "ssh",
-            "-F",
-            "/dev/null",
             "-p",
             str(self.port),
             "-o",
@@ -318,14 +324,14 @@ class Fixture:
         ).stdout.strip()
 
 
-TRANSCRIPTS: dict[int, bytearray] = {}
+TRANSCRIPTS: dict[int, tuple[bytearray, threading.Thread]] = {}
 
 
 def _drain_forever(fd, pid):
     """Keep reading a client's terminal so it never blocks on a full pty
     buffer (a blocked ssh client stops relaying its forwarded agent). The
     tail is kept for failure reports."""
-    buffer = TRANSCRIPTS.setdefault(pid, bytearray())
+    buffer = bytearray()
 
     def loop():
         try:
@@ -335,12 +341,14 @@ def _drain_forever(fd, pid):
         except OSError:
             pass
 
-    threading.Thread(target=loop, daemon=True).start()
+    reader = threading.Thread(target=loop, daemon=True)
+    TRANSCRIPTS[pid] = buffer, reader
+    reader.start()
 
 
 def report_failure(fixture, pid):
     """Print what a failing login saw, and sshd's log."""
-    text = bytes(TRANSCRIPTS.get(pid, b"")).decode(errors="replace")
+    text = bytes(TRANSCRIPTS[pid][0]).decode(errors="replace")
     print("    client terminal tail:", text[-1500:].replace("\x1b", "^["))
     log = fixture.root / "sshd.log"
     if log.exists():
@@ -441,11 +449,11 @@ def run(fixture: Fixture, sshd):
     check("panes keep a working agent after the newest client leaves", probe.returncode == 0)
     stop(second_agent)
 
-    if all((fixture.bin / t).exists() for t in ("et", "etserver", "etterminal")):
+    if {"et", "etserver", "etterminal"} <= fixture.tools.keys():
         run_et(fixture)
     else:
         print("=== ET: skipped (et, etserver, or etterminal missing) ===")
-    if (fixture.bin / "herdr").exists():
+    if "herdr" in fixture.tools:
         run_herdr(fixture)
     else:
         print("=== Herdr: skipped (herdr missing) ===")
@@ -481,6 +489,27 @@ def et_argv(fixture, agent, et_port, command):
     return argv + [f"{fixture.user}@{LOOPBACK}:{et_port}"]
 
 
+def wait_et(pid: int, ready: Callable[[], bool], stage: str) -> None:
+    """Require an observation from the remote session, even for a successful exit."""
+
+    def observed() -> bool:
+        # Check the marker after waitpid so a fast command can finish and exit
+        # between polls without being mistaken for a startup failure.
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if ready():
+            return True
+        if done:
+            output, reader = TRANSCRIPTS[pid]
+            reader.join(timeout=1)
+            tail = bytes(output[-1000:]).decode(errors="replace")
+            code = os.waitstatus_to_exitcode(status)
+            raise AssertionError(f"ET client exited {code} before {stage}. Output tail {tail!r}")
+        return False
+
+    if not wait_for(observed, 20):
+        raise AssertionError(f"Timed out waiting for {stage} from ET client {pid}")
+
+
 def run_et(fixture):
     print("=== ET ===")
     et_port = free_port()
@@ -509,8 +538,9 @@ def run_et(fixture):
     before = fixture.target()
     # A command typed into the ET login shell, as `et -c` does, with a link
     # that still answers: a login only repairs, so nothing moves.
-    pid = fixture.pty_spawn(et_argv(fixture, a4, et_port, "sleep 3"))
-    time.sleep(5)
+    completed = fixture.root / "command-complete"
+    pid = fixture.pty_spawn(et_argv(fixture, a4, et_port, f"sleep 3 && touch {completed}"))
+    wait_et(pid, completed.is_file, "command completion")
     check(
         "an ET command session never moves a working link",
         fixture.target() == before,
@@ -519,12 +549,17 @@ def run_et(fixture):
     _kill(pid)
     # An ET login that runs ds attaches, so the link moves to ET's forwarded agent.
     pid = fixture.pty_spawn(et_argv(fixture, a3, et_port, "ds"))
-    moved = wait_for(lambda: "et_forward_sock" in fixture.target() and fixture.target(), 20)
+    wait_et(pid, lambda: "et_forward_sock" in fixture.target(), "agent forwarding")
+    moved = fixture.target()
     check(
-        "ds over an ET login moves the link to ET's forwarded agent", bool(moved), fixture.target()
+        "ds over an ET login moves the link to ET's forwarded agent",
+        "et_forward_sock" in moved,
+        moved,
     )
-    origin = (fixture.home / ".local/state/ds/agent-link.origin").read_text() if moved else ""
-    check("ET's forwarded agent is recorded as forwarded", origin.endswith("forwarded\n"), origin)
+    origin = fixture.home / ".local/state/ds/agent-link.origin"
+    # The old SSH target was also forwarded. The new record follows the link swap.
+    recorded = wait_for(lambda: origin.is_file() and origin.read_text() == f"{moved}\tforwarded\n")
+    check("ET's forwarded agent is recorded as forwarded", recorded, moved)
     probe = subprocess.run(
         ["ssh-add", "-l"],
         env={**fixture.base_env(), "SSH_AUTH_SOCK": str(fixture.link)},

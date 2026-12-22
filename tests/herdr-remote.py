@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from fixture_processes import FixtureCase, run_tests
+from fixture_tools import tool_path
 
 DS = Path(__file__).resolve().parents[1] / "bin" / "ds"
 PTY_LOGIN = Path(__file__).with_name("pty-login.py")
@@ -28,17 +29,18 @@ class NativeRemote(FixtureCase):
         self.bin.mkdir()
         self.config.mkdir(parents=True)
         self.env = {
-            "PATH": str(self.bin),
             "HOME": str(self.root),
             "XDG_CONFIG_HOME": str(self.config.parent),
             "XDG_STATE_HOME": str(self.root / "state"),
             "DS_SHELL_NAME": "bash",
             "DS_TEST_LOGS": str(self.root),
         }
+        tools = {}
         for name in ("bash", "cat", "dirname"):
             binary = shutil.which(name)
             assert binary is not None, name
-            (self.bin / name).symlink_to(binary)
+            tools[name] = Path(binary)
+        self.env["PATH"] = tool_path(self.bin, tools)
         for name in ("herdr", "ssh", "et", "tmux", "termnav", "autossh"):
             stub = self.bin / name
             stub.write_text(

@@ -17,6 +17,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from fixture_processes import protected, reap, stop, supervise
+from fixture_tools import tool_path
 
 LOOPBACK = "127.0.0.1"
 SESSION = "screenshot"
@@ -104,7 +105,6 @@ def executable(path, source):
 def environment(root, herdr, user):
     """Use separate client/server homes, including Herdr sockets and assets."""
     env = {
-        "PATH": f"{root / 'bin'}:/usr/bin:/bin",
         "USER": user,
         "SHELL": "/bin/bash",
         "ET_NO_TELEMETRY": "1",
@@ -123,7 +123,7 @@ def environment(root, herdr, user):
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         env[key] = str(path)
     (root / "bin").mkdir()
-    (root / "bin/herdr").symlink_to(herdr)
+    env["PATH"] = tool_path(root / "bin", {"herdr": herdr}, "/usr/bin:/bin")
     config = root / "config/herdr/config.toml"
     config.parent.mkdir()
     config.write_text(
@@ -199,7 +199,7 @@ def run_case(root, args, route):
         "--terminal-path",
         f"{args.et_bin / 'etterminal'} --logdir={root}",
     ]
-    herdr = [args.herdr, "--session", SESSION]
+    herdr = ["herdr", "--session", SESSION]
 
     def remote_call(*cmd):
         return subprocess.check_output([*herdr, *cmd], env=remote, cwd=remote["HOME"], timeout=5)
@@ -445,7 +445,7 @@ def run_case(root, args, route):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("herdr", "wezterm-gui", "et-bin", "termnav", "sshd"):
-        parser.add_argument(f"--{name}", type=lambda value: Path(value).resolve(), required=True)
+        parser.add_argument(f"--{name}", type=lambda value: Path(value).absolute(), required=True)
     args = parser.parse_args()
     for route in ("stdio", "forward"):
         # Keep Unix socket paths short even when the runner workspace is long.
