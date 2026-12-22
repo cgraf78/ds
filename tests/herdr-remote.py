@@ -6,8 +6,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
 from pathlib import Path
+
+from fixture_processes import FixtureCase, run_tests
 
 DS = Path(__file__).resolve().parents[1] / "bin" / "ds"
 PTY_LOGIN = Path(__file__).with_name("pty-login.py")
@@ -15,7 +16,7 @@ ATTACH = ("--mux", "herdr", "host.example", "-c", "herdr-remote")
 NATIVE_ARGS = ["--remote", "host.example", "--session", "ds"]
 
 
-class NativeRemote(unittest.TestCase):
+class NativeRemote(FixtureCase):
     """Use a closed PATH so an unexpected client cannot reach a live session."""
 
     def setUp(self) -> None:
@@ -210,4 +211,4 @@ class NativeRemote(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    run_tests()

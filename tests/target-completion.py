@@ -9,9 +9,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
 from collections.abc import Sequence
 from pathlib import Path
+
+from fixture_processes import FixtureCase, run_tests
 
 TESTS = Path(__file__).resolve().parent
 SESSIONS = [
@@ -68,7 +69,7 @@ else:
 """
 
 
-class CompletionTest(unittest.TestCase):
+class CompletionTest(FixtureCase):
     """Tab must produce a literal argv value in the shell that runs `ds`."""
 
     def complete(
@@ -123,6 +124,7 @@ class CompletionTest(unittest.TestCase):
                     env=env,
                     cwd=root,
                     stdout=output,
+                    timeout=6,
                     check=True,
                 )
             setup = f"source {shlex.quote(str(snippet))}"
@@ -604,4 +606,4 @@ class CompletionTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    run_tests()

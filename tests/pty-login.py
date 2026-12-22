@@ -21,10 +21,14 @@ import argparse
 import fcntl
 import os
 import select
-import signal
 import sys
 import termios
 import time
+from pathlib import Path
+
+# Some shell callers use -I. Add only this trusted sibling directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_processes import descendants, protected, reap, supervise  # noqa: E402
 
 TIMEOUT_EXIT = 124
 
@@ -112,8 +116,6 @@ def wait(pid: int, master: int, timeout: float) -> tuple[int | None, bytes]:
                 output += chunk
             else:
                 master_open = False
-    os.kill(pid, signal.SIGKILL)
-    os.waitpid(pid, 0)
     return None, bytes(output)
 
 
@@ -128,15 +130,21 @@ def main() -> int:
     if not argv:
         parser.error("missing shell command after --")
 
+    master = None
     try:
-        pid, master = spawn(argv, args.input.encode())
-    except BlockingIOError as exc:
-        sys.stderr.write(f"pty-login: input does not fit the pty input queue: {exc}\n")
-        return 2
-    try:
+        try:
+            with protected():
+                pid, master = spawn(argv, args.input.encode())
+        except BlockingIOError as exc:
+            sys.stderr.write(f"pty-login: input does not fit the pty input queue: {exc}\n")
+            return 2
         code, output = wait(pid, master, args.timeout)
     finally:
-        os.close(master)
+        with protected():
+            owned = descendants()
+            if master is not None:
+                os.close(master)
+            reap(owned)
     sys.stdout.write(output.decode(errors="replace"))
     if code is None:
         sys.stderr.write(f"pty-login: {argv[0]} still running after {args.timeout}s; output:\n")
@@ -146,4 +154,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with supervise():
+        sys.exit(main())

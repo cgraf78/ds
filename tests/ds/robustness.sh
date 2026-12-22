@@ -141,32 +141,33 @@ unset -f chmod
 # valid name still creates an exactly-findable session. Isolated socket, no
 # user config, server killed afterwards.
 if [[ -n "$REAL_TMUX" ]]; then
-  _robust_sock="ds-test-robust-$$"
+  _test_tmux_socket "$REAL_TMUX" robust
+  _robust_sock=$TEST_TMUX_SOCKET
   _robust_bin=$(_tmpdir)
   # shellcheck disable=SC2016  # intentional — the shim needs a literal $@
   cat >"$_robust_bin/tmux" <<EOF
 #!/usr/bin/env bash
-exec "$REAL_TMUX" -L "$_robust_sock" -f /dev/null "\$@"
+exec "$REAL_TMUX" -S "$_robust_sock" -f /dev/null "\$@"
 EOF
   chmod +x "$_robust_bin/tmux"
   _robust_rc=0
-  _robust_out=$(PATH="$_robust_bin:$PATH" HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" ':rej:ected' --no-attach 2>&1) || _robust_rc=$?
+  _robust_out=$(PATH="$_robust_bin:$PATH" HOME="$TEST_HOME" TMUX="" TMUX_PANE="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" ':rej:ected' --no-attach 2>&1) || _robust_rc=$?
   _assert_exit "tmux: colon name rejected" 1 "$_robust_rc"
   _assert_contains "tmux: rejection message" "invalid session name" "$_robust_out"
-  if "$REAL_TMUX" -L "$_robust_sock" -f /dev/null ls >/dev/null 2>&1; then
+  if "$REAL_TMUX" -S "$_robust_sock" -f /dev/null ls >/dev/null 2>&1; then
     _fail "tmux: rejected name starts no server"
   else
     _pass "tmux: rejected name starts no server"
   fi
   _robust_rc=0
-  PATH="$_robust_bin:$PATH" HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" :oksession --no-attach >/dev/null 2>&1 || _robust_rc=$?
+  PATH="$_robust_bin:$PATH" HOME="$TEST_HOME" TMUX="" TMUX_PANE="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" :oksession --no-attach >/dev/null 2>&1 || _robust_rc=$?
   _assert_exit "tmux: valid name creates session" 0 "$_robust_rc"
-  if "$REAL_TMUX" -L "$_robust_sock" -f /dev/null has-session -t '=oksession' >/dev/null 2>&1; then
+  if "$REAL_TMUX" -S "$_robust_sock" -f /dev/null has-session -t '=oksession' >/dev/null 2>&1; then
     _pass "tmux: created session is exactly findable"
   else
     _fail "tmux: created session is exactly findable"
   fi
-  "$REAL_TMUX" -L "$_robust_sock" -f /dev/null kill-server >/dev/null 2>&1 || true
+  _stop_test_tmux "$_robust_sock"
 fi
 
 # ---------------------------------------------------------------------------

@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import argparse
 import base64
-import ctypes
 import json
 import os
 import pwd
 import secrets
 import shlex
-import signal
 import socket
 import subprocess
 import tempfile
@@ -18,9 +16,10 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+from fixture_processes import protected, reap, stop, supervise
+
 LOOPBACK = "127.0.0.1"
 SESSION = "screenshot"
-PR_SET_CHILD_SUBREAPER = 36
 DS = Path(__file__).resolve().parents[1] / "bin/ds"
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
@@ -77,47 +76,6 @@ def wait(label, predicate, *children, seconds=20):
             return result
         time.sleep(0.05)
     raise AssertionError(f"Timed out waiting for {label}")
-
-
-def stop(child):
-    """Stop only this test's group, including proxy and SSH descendants."""
-    if child.returncode is not None:
-        return  # The leader was already reaped. Adopted descendants are reaped separately.
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(child.pid, sig)
-        except ProcessLookupError:
-            pass
-        try:
-            child.wait(timeout=3)
-            return
-        except subprocess.TimeoutExpired:
-            continue
-    raise AssertionError(f"Could not stop fixture process group {child.pid}")
-
-
-def reap():
-    """Reap adopted fixture children, including processes that opened their own PTY session."""
-    pid = os.getpid()
-    children = Path(f"/proc/self/task/{pid}/children")
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            # /proc can omit a live child if a sibling exits during the read.
-            # Only waitpid's ECHILD establishes that the fixture is clean.
-            try:
-                if os.waitpid(-1, os.WNOHANG)[0]:
-                    continue
-            except ChildProcessError:
-                return
-            owned = [int(value) for value in children.read_text().split()]
-            for child in owned:
-                try:
-                    os.kill(child, sig)
-                except ProcessLookupError:
-                    pass
-            time.sleep(0.02)
-    raise AssertionError("Could not reap test-owned descendants")
 
 
 def free_ports(count):
@@ -248,6 +206,7 @@ def run_case(root, args, route):
 
     with ExitStack() as stack:
 
+        @protected()
         def launch(name, cmd, env, *, owner=stack, pass_fds=()):
             with (root / f"{name}.log").open("ab") as log:
                 child = subprocess.Popen(
@@ -488,11 +447,6 @@ def main():
     for name in ("herdr", "wezterm-gui", "et-bin", "termnav", "sshd"):
         parser.add_argument(f"--{name}", type=lambda value: Path(value).resolve(), required=True)
     args = parser.parse_args()
-    # Linux reparents orphaned grandchildren here instead of to init, so the
-    # fixture can clean up PTY and SSH children that leave their original group.
-    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code))
     for route in ("stdio", "forward"):
         # Keep Unix socket paths short even when the runner workspace is long.
         with tempfile.TemporaryDirectory(prefix="ds-paste-", dir="/tmp") as directory:
@@ -519,13 +473,10 @@ def main():
                         )
                 raise
             finally:
-                reap()
+                with protected():
+                    reap()
 
 
 if __name__ == "__main__":
-
-    def terminate(signum, _frame):
-        raise SystemExit(128 + signum)
-
-    signal.signal(signal.SIGTERM, terminate)
-    main()
+    with supervise():
+        main()

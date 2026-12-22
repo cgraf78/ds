@@ -36,6 +36,12 @@ private tmux server, then ET (`etserver` with a private FIFO) and Herdr cases
 when those tools are installed. It skips when `sshd` is missing (some CI
 images); macOS and images that ship `sshd` run it.
 
+`python3 tests/fixture-cleanup.py` interrupts those private logins with HUP,
+INT and TERM and exercises a final session creation during shutdown. The
+runner owns a foreground tmux server. Its clients cannot start a replacement.
+Run the Python suites as separate processes so the Linux child reaper owns
+only the current suite's descendants.
+
 `tests/native-targets.py` exercises literal targeting and lifecycle races on
 private tmux sockets. `tests/target-completion.py` sends real Tab keystrokes
 through Bash and Zsh and checks the resulting arguments. The Python tests use

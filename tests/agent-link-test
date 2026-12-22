@@ -25,55 +25,33 @@ done
 # Nothing from the caller's session may steer these tests.
 unset TMUX TMUX_PANE HERDR_ENV HERDR_PANE_ID HERDR_SESSION HERDR_SOCKET_PATH STY ZELLIJ \
   SSH_CONNECTION SSH_CLIENT SSH_TTY BASH_ENV ENV DS_AGENT_LINK DS_STATE_DIR XDG_STATE_HOME \
-  NO_MUX NO_TMUX DOTFILES_MUX
+  NO_MUX NO_TMUX DOTFILES_MUX ZDOTDIR XDG_CONFIG_HOME SSH_AUTH_SOCK
 
 ROOT=$(_tmpdir)
 # Short socket paths: macOS limits sun_path to 104 bytes, and one case puts a
 # real agent socket at the link path, so HOME lives under the short root too.
-SOCKS=$(mktemp -d /tmp/dsal.XXXXXX)
+_test_socket_dir
+SOCKS=$TEST_SOCKET_DIR
 export HOME="$SOCKS/h"
 mkdir -p "$HOME"
 LINK="$HOME/.ssh/auth_sock"
 STATE="$HOME/.local/state/ds"
-AGENT_PIDS=()
-OTHER_PIDS=()
-# Private tmux servers (-L names) and the socket files they create, recorded
-# as each server starts so cleanup removes exactly those files.
-TMUX_SERVERS=()
-TMUX_SOCK_FILES=()
-
-# Stop this suite's agents and tmux server, then run the helpers' cleanup,
-# which owns the suite temporary root.
-_agent_link_cleanup() {
-  local pid name
-  for pid in "${AGENT_PIDS[@]}" "${OTHER_PIDS[@]}"; do
-    kill "$pid" 2>/dev/null || true
-  done
-  if command -v tmux >/dev/null 2>&1; then
-    for name in "${TMUX_SERVERS[@]}"; do
-      tmux -L "$name" kill-server >/dev/null 2>&1 || true
-    done
-  fi
-  if ((${#TMUX_SOCK_FILES[@]})); then
-    rm -f -- "${TMUX_SOCK_FILES[@]}"
-  fi
-  rm -rf "$SOCKS"
-  _cleanup
-}
-trap '_agent_link_cleanup || exit "$?"' EXIT
-trap '_agent_link_cleanup || :; exit 129' HUP
-trap '_agent_link_cleanup || :; exit 130' INT
-trap '_agent_link_cleanup || :; exit 143' TERM
 
 ssh-keygen -q -t ed25519 -N '' -C ds-agent-link-test -f "$ROOT/key" >/dev/null
 
 # Start an agent at $1 holding the test key (unless $2 is "empty"). Sets
 # AGENT_PID; call it directly, never in $(...), so cleanup sees every PID.
 _agent() {
-  local sock="$1" out
-  out=$(ssh-agent -a "$sock" -s) || return 1
-  AGENT_PID=$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p' <<<"$out")
-  AGENT_PIDS+=("$AGENT_PID")
+  local sock="$1" attempt
+  _start_test_job ssh-agent -D -a "$sock"
+  AGENT_PID=$TEST_JOB
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    [[ ! -S "$sock" ]] || break
+    sleep 0.05
+  done
+  [[ -S "$sock" ]] || {
+    echo "agent did not start on $sock" >&2; return 1
+  }
   if [[ "${2:-}" != empty ]]; then
     SSH_AUTH_SOCK="$sock" ssh-add -q "$ROOT/key" 2>/dev/null
   fi
@@ -112,7 +90,7 @@ _agent "$EMPTY" empty
 
 HAVE_HANG=0
 if command -v python3 >/dev/null 2>&1; then
-  python3 -I -c '
+  _start_test_job python3 -I -c '
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX)
 s.bind(sys.argv[1])
@@ -121,8 +99,7 @@ conns = []
 while True:
     c, _ = s.accept()
     conns.append(c)
-' "$HANG" </dev/null >/dev/null 2>&1 &
-  OTHER_PIDS+=("$!")
+' "$HANG"
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     [[ -S "$HANG" ]] && break
     sleep 0.1
@@ -149,6 +126,7 @@ SSH_AUTH_SOCK="$A2" _ds agent-link repair-login
 _assert_eq "repair keeps a working link" "$A1" "$(_target)"
 SSH_AUTH_SOCK="$EMPTY" _ds agent-link repair-login
 _assert_eq "an agent without keys is not adopted" "$A1" "$(_target)"
+_test_tracked_pid_still_live "$P1"
 kill "$P1"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   [[ -S "$A1" ]] || break
@@ -218,7 +196,8 @@ _agent "$LINK"
 SSH_AUTH_SOCK="$A3" _ds agent-link repair-login
 _assert_true "a real socket at the link path is left alone" test -S "$LINK" -a ! -L "$LINK"
 _assert_contains "status explains a non-symlink link path" "not a symlink" "$(_ds agent-link status)"
-kill "${AGENT_PIDS[-1]}" 2>/dev/null || true
+_test_tracked_pid_still_live "$AGENT_PID"
+kill "$AGENT_PID"
 sleep 0.2
 rm -f "$LINK"
 SPACED="$SOCKS/with space"
@@ -346,7 +325,8 @@ fi
 
 if command -v tmux >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   echo "=== tmux hooks ==="
-  TMUX_SOCK="ds-agent-link-test-$$"
+  _test_tmux_socket "$(command -v tmux)" hooks
+  TMUX_SOCK=$TEST_TMUX_SOCKET
   BIN="$ROOT/bin"
   mkdir -p "$BIN"
   ln -s "$DS" "$BIN/ds"
@@ -357,28 +337,25 @@ if command -v tmux >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
 set -g update-environment "SSH_AUTH_SOCK"
 run-shell 'if command -v ds >/dev/null 2>&1; then ds agent-link tmux-hooks --apply >/dev/null 2>&1; fi'
 CONF
-  T() { tmux -L "$TMUX_SOCK" "$@"; }
-  TMUX_SERVERS+=("$TMUX_SOCK")
-  SSH_AUTH_SOCK="$A2" tmux -L "$TMUX_SOCK" -f "$ROOT/tmux.conf" new-session -d -s s1 'sleep 300'
-  TMUX_SOCK_FILES+=("$(T display-message -p '#{socket_path}')")
+  T() { tmux -S "$TMUX_SOCK" "$@"; }
+  SSH_AUTH_SOCK="$A2" T -f "$ROOT/tmux.conf" new-session -d -s s1 'sleep 300'
   hooks=$(T show-hooks -g)
   _assert_contains "hooks are installed at config load" "client-attached[150]" "$hooks"
   T source-file "$ROOT/tmux.conf"
   count=$(T show-hooks -g | grep -c '\[150\]' || true)
   _assert_eq "a config reload does not duplicate hooks" "3" "$count"
   # Static config lines from --print install exactly what --apply does.
-  PRINT_SOCK="ds-agent-link-print-$$"
-  P() { tmux -L "$PRINT_SOCK" "$@"; }
-  TMUX_SERVERS+=("$PRINT_SOCK")
+  _test_tmux_socket "$(command -v tmux)" print
+  PRINT_SOCK=$TEST_TMUX_SOCKET
+  P() { tmux -S "$PRINT_SOCK" "$@"; }
   _ds agent-link tmux-hooks --print --ds "$BIN/ds" >"$ROOT/print.conf"
   P -f /dev/null new-session -d -s p1 'sleep 300'
-  TMUX_SOCK_FILES+=("$(P display-message -p '#{socket_path}')")
   P source-file "$ROOT/print.conf"
   _assert_eq "--print lines install the hooks --apply installs" \
     "$(T show-hooks -g | grep '\[150\]')" "$(P show-hooks -g | grep '\[150\]')"
   # The ~/ form reaches the hook's shell unexpanded, and that shell finds ds
   # under the server's HOME with the documented argv.
-  P kill-server >/dev/null 2>&1 || true
+  _stop_test_tmux "$PRINT_SOCK"
   mkdir -p "$HOME/.local/bin"
   printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>%s\n' "$ROOT/hook-argv" >"$HOME/.local/bin/ds"
   chmod +x "$HOME/.local/bin/ds"
@@ -388,7 +365,7 @@ CONF
   # shellcheck disable=SC2088 # Match the literal path tmux stores.
   _assert_contains "tmux keeps the ~/ path for the hook's shell" \
     "~/.local/bin/ds agent-link tmux-detached" "$(P show-hooks -g)"
-  TERM=xterm-256color python3 -I -c '
+  TERM=xterm-256color _start_test_job python3 -I -c '
 import os, pty, sys
 pid, fd = pty.fork()
 if pid == 0:
@@ -399,8 +376,7 @@ try:
 except OSError:
     pass
 os.waitpid(pid, 0)
-' tmux -L "$PRINT_SOCK" attach -t p1 </dev/null >/dev/null 2>&1 &
-  OTHER_PIDS+=("$!")
+' tmux -S "$PRINT_SOCK" attach -t p1
   hook_argv() {
     local i
     for ((i = 0; i < 50; i++)); do
@@ -413,13 +389,13 @@ os.waitpid(pid, 0)
   print_client=$(P list-clients -F '#{client_name}' | head -1)
   _assert_eq "the hook passes the documented argv" \
     "agent-link tmux-attached x$print_client x$print_client" "$(head -1 "$ROOT/hook-argv")"
-  P kill-server >/dev/null 2>&1 || true
+  _stop_test_tmux "$PRINT_SOCK"
   rm -f "$HOME/.local/bin/ds"
   # Attach a client on a pseudo-terminal of a fixed size. BSD and util-linux
   # script(1) differ, and BSD script gives up without a terminal on stdin.
   attach() {
     local sock="$1"
-    TERM=xterm-256color SSH_AUTH_SOCK="$sock" python3 -I -c '
+    TERM=xterm-256color SSH_AUTH_SOCK="$sock" _start_test_job python3 -I -c '
 import fcntl, os, pty, struct, sys, termios
 pid, fd = pty.fork()
 if pid == 0:
@@ -431,8 +407,7 @@ try:
 except OSError:
     pass
 os.waitpid(pid, 0)
-' tmux -L "$TMUX_SOCK" attach -t s1 </dev/null >/dev/null 2>&1 &
-    OTHER_PIDS+=("$!")
+' tmux -S "$TMUX_SOCK" attach -t s1
   }
   wait_target() {
     local want="$1" i
@@ -470,6 +445,7 @@ os.waitpid(pid, 0)
   T switch-client -c "$oldest" -t s1
   sleep 0.5
   newest=$(T list-clients -F '#{client_created} #{client_name}' | sort -n | tail -1 | cut -d' ' -f2)
+  _test_tracked_pid_still_live "$P2"
   kill "$P2"
   sleep 0.3
   T detach-client -t "$newest"
@@ -479,14 +455,14 @@ os.waitpid(pid, 0)
   T set-environment -g SSH_AUTH_SOCK "$A3"
   SHIM="$ROOT/shim"
   mkdir -p "$SHIM"
-  printf '#!/bin/sh\nexec %s -L %s "$@"\n' "$(command -v tmux)" "$TMUX_SOCK" >"$SHIM/tmux"
+  printf '#!/bin/sh\nexec "%s" -S "%s" "$@"\n' "$(command -v tmux)" "$TMUX_SOCK" >"$SHIM/tmux"
   chmod +x "$SHIM/tmux"
   # shellcheck disable=SC2016 # Expanded by the sourced ds below.
   PATH="$SHIM:$PATH" DS_SOURCED=1 SSH_AUTH_SOCK="$A3" bash -c \
     '. "$0"; _agent_link_prepare_attach tmux' "$DS" </dev/null >/dev/null 2>&1
   _assert_eq "a ds attach heals an existing session" "SSH_AUTH_SOCK=$LINK" "$(T show-environment -t s2 SSH_AUTH_SOCK)"
   _assert_eq "a ds attach heals the server environment" "SSH_AUTH_SOCK=$LINK" "$(T show-environment -g SSH_AUTH_SOCK)"
-  T kill-server >/dev/null 2>&1 || true
+  _stop_test_tmux "$TMUX_SOCK"
 fi
 
 echo "=== Hook arguments ==="

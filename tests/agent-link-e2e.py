@@ -9,10 +9,12 @@ ssh-agent, or tmux is missing.
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import os
 import pty
 import pwd
+import shlex
 import shutil
 import signal
 import socket
@@ -25,6 +27,8 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
+
+from fixture_processes import descendants, protected, reap, stop, stop_tmux, supervise, wait_closed
 
 LOOPBACK = "127.0.0.1"
 DS = Path(__file__).resolve().parents[1] / "bin/ds"
@@ -73,30 +77,46 @@ class Fixture:
         self.home = root / "home"
         self.bin = root / "bin"
         self.link = self.home / ".ssh/auth_sock"
-        self.tmux_label = f"ds-al-e2e-{os.getpid()}"
+        self.socket = root / "tmux.sock"
         self.real_tmux = shutil.which("tmux")
         self.user = pwd.getpwuid(os.getuid()).pw_name
         self.children: list[subprocess.Popen] = []
+        self.clients: dict[int, int] = {}
+        self.server = None
+        self.herdr = None
         self.stack.callback(self.cleanup)
 
-    def cleanup(self):
-        subprocess.run(
-            [self.real_tmux, "-L", self.tmux_label, "kill-server"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        for child in reversed(self.children):
-            if child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    child.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL)
+    def cleanup(self) -> None:
+        """Stop the producers first. Keep the private socket reachable until the end."""
+        server_pid = self.server.pid if self.server else None
+        # ExitStack still runs later stages after an individual stop fails.
+        with ExitStack() as cleanup:
+            cleanup.callback(reap)
+            if self.server:
+                cleanup.callback(stop, self.server)
+            cleanup.callback(stop_tmux, self.real_tmux, self.socket)
+            owned = {}
+            if self.herdr:
+                path = self.home / ".config/herdr/sessions" / self.herdr / "herdr.sock"
+                cleanup.callback(wait_closed, path)
+            cleanup.callback(reap, owned, exclude=server_pid)
+            if self.herdr:
+                cleanup.callback(
+                    subprocess.run,
+                    ["herdr", "--session", self.herdr, "server", "stop"],
+                    env=self.base_env(),
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            for child in self.children:
+                cleanup.callback(stop, child)
+            for pid, fd in self.clients.items():
+                cleanup.callback(os.close, fd)
+                cleanup.callback(_kill, pid)
+            owned.update(descendants(server_pid))
 
+    @protected()
     def spawn(self, cmd, env=None, **kw):
         child = subprocess.Popen(
             cmd,
@@ -127,7 +147,7 @@ class Fixture:
         os.chmod(self.home / ".ssh", 0o700)
         (self.bin / "ds").symlink_to(DS)
         # Tools that may live outside the fixture PATH (a per-user install).
-        for tool in ("herdr", "et", "etterminal", "etserver", "zsh"):
+        for tool in ("bash", "herdr", "et", "etterminal", "etserver", "zsh"):
             found = shutil.which(tool)
             if found and not (self.bin / tool).exists():
                 (self.bin / tool).symlink_to(found)
@@ -138,8 +158,32 @@ class Fixture:
             "ds agent-link tmux-hooks --apply >/dev/null 2>&1; fi'\n"
         )
         shim = self.bin / "tmux"
-        shim.write_text(f'#!/bin/sh\nexec {self.real_tmux} -L {self.tmux_label} -f {conf} "$@"\n')
+        # -D keeps the server waitable and -N forbids a racing login from
+        # starting a replacement once teardown begins.
+        cmd = [self.real_tmux, "-S", str(self.socket), "-f", str(conf)]
+        shim.write_text(f'#!/bin/sh\nexec {shlex.join(cmd)} -N "$@"\n')
         shim.chmod(0o755)
+        parent = os.getpid()
+
+        def follow_parent() -> None:
+            # Before any drain threads exist, request TERM even on parent SIGKILL.
+            if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent:
+                os._exit(1)
+
+        with protected():
+            self.server = subprocess.Popen(
+                [*cmd, "-D"],
+                env=self.base_env(),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                preexec_fn=follow_parent if sys.platform.startswith("linux") else None,
+            )
+        if not wait_for(
+            lambda: self.tmux("display-message", "-p", "#{pid}") == str(self.server.pid), 5
+        ):
+            raise AssertionError(f"tmux did not start on {self.socket}")
         rc = 'export HISTFILE=/dev/null\nDS_SSH_AUTO_ATTACH=ds\neval "$(ds init {shell})"\n'
         (self.home / ".zshrc").write_text(rc.format(shell="zsh"))
         (self.home / ".bashrc").write_text(rc.format(shell="bash"))
@@ -155,16 +199,19 @@ class Fixture:
 
     def agent(self, name):
         sock = self.root / "s" / name
-        out = subprocess.check_output(["ssh-agent", "-a", str(sock), "-s"], text=True)
-        pid = int(out.split("SSH_AGENT_PID=")[1].split(";")[0])
-        self.stack.callback(lambda: _kill(pid))
+        agent = self.spawn(["ssh-agent", "-D", "-a", str(sock)])
+        if (
+            not wait_for(lambda: sock.is_socket() or agent.poll() is not None, 5)
+            or agent.poll() is not None
+        ):
+            raise AssertionError(f"ssh-agent did not start on {sock}")
         subprocess.run(
             ["ssh-add", "-q", str(self.key)],
-            env={**os.environ, "SSH_AUTH_SOCK": str(sock)},
+            env={**self.base_env(), "SSH_AUTH_SOCK": str(sock)},
             check=True,
             stderr=subprocess.DEVNULL,
         )
-        return sock, pid
+        return sock, agent
 
     def start_sshd(self, sshd):
         port = free_port()
@@ -240,22 +287,19 @@ class Fixture:
         argv = self.ssh_argv(agent, "-tt", *extra)
         if command:
             argv.append(command)
-        pid, fd = pty.fork()
-        if pid == 0:
-            env = self.base_env()
-            os.execvpe("ssh", argv, env)
-        _winsize(fd)
-        _drain_forever(fd, pid)
-        self.stack.callback(lambda: _kill(pid))
-        return pid
+        return self.pty_spawn(argv)
 
+    @protected()
     def pty_spawn(self, argv):
         pid, fd = pty.fork()
         if pid == 0:
-            os.execvpe(argv[0], argv, self.base_env())
+            try:
+                os.execvpe(argv[0], argv, self.base_env())
+            finally:
+                os._exit(127)
+        self.clients[pid] = fd
         _winsize(fd)
         _drain_forever(fd, pid)
-        self.stack.callback(lambda: _kill(pid))
         return pid
 
     def target(self):
@@ -266,7 +310,8 @@ class Fixture:
 
     def tmux(self, *args):
         return subprocess.run(
-            [self.real_tmux, "-L", self.tmux_label, *args],
+            [self.real_tmux, "-S", self.socket, *args],
+            timeout=3,
             capture_output=True,
             text=True,
             check=False,
@@ -311,18 +356,14 @@ def _kill(pid):
     """Stop a direct child: TERM, then KILL after a grace period, and reap it."""
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                return
             os.kill(pid, sig)
-        except (ProcessLookupError, PermissionError):
+            if wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0], 3):
+                return
+        except (ProcessLookupError, ChildProcessError):
             return
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                done, _ = os.waitpid(pid, os.WNOHANG)
-            except ChildProcessError:
-                return
-            if done:
-                return
-            time.sleep(0.05)
+    raise AssertionError(f"PTY child {pid} survived SIGKILL")
 
 
 def forwarded(target):
@@ -337,7 +378,7 @@ def forwarded(target):
 def run(fixture: Fixture, sshd):
     fixture.setup()
     a1, _ = fixture.agent("a1")
-    a2, a2_pid = fixture.agent("a2")
+    a2, second_agent = fixture.agent("a2")
     fixture.start_sshd(sshd)
 
     print("=== ssh login with ds auto-attach ===")
@@ -398,7 +439,7 @@ def run(fixture: Fixture, sshd):
         check=False,
     )
     check("panes keep a working agent after the newest client leaves", probe.returncode == 0)
-    _kill(a2_pid)
+    stop(second_agent)
 
     if all((fixture.bin / t).exists() for t in ("et", "etserver", "etterminal")):
         run_et(fixture)
@@ -497,7 +538,7 @@ def run_et(fixture):
 def run_herdr(fixture):
     print("=== Herdr through ds ===")
     a5, _ = fixture.agent("a5")
-    session = f"al{os.getpid()}"
+    session = fixture.herdr = f"al{os.getpid()}"
     pid = fixture.interactive(a5, command=f"exec ds --mux herdr :{session}")
     agent_link = fixture.home / f".config/herdr/sessions/{session}/herdr.sock.agent"
     anchored = wait_for(lambda: agent_link.is_symlink() and os.readlink(agent_link), 20)
@@ -512,18 +553,10 @@ def run_herdr(fixture):
             "    session dirs:",
             [str(p) for p in sessions.glob("*/*")] if sessions.exists() else "none",
         )
-    subprocess.run(
-        ["herdr", "--session", session, "server", "stop"],
-        env=fixture.base_env(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=15,
-        check=False,
-    )
     _kill(pid)
 
 
-def main():
+def main(run_case=run):
     sshd = find_sshd()
     missing = [
         t for t in ("ssh", "ssh-agent", "ssh-add", "ssh-keygen", "tmux") if not shutil.which(t)
@@ -533,12 +566,18 @@ def main():
             f"agent-link-e2e: skipping (missing {', '.join(missing + ([] if sshd else ['sshd']))})"
         )
         return 0
-    base = Path(tempfile.mkdtemp(prefix="dsale.", dir="/tmp"))
-    try:
-        with ExitStack() as stack:
-            run(Fixture(stack, base), sshd)
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
+    with supervise():
+        stack = ExitStack()
+        base = None
+        try:
+            with protected():
+                base = Path(tempfile.mkdtemp(prefix="dsale.", dir="/tmp"))
+            run_case(Fixture(stack, base), sshd)
+        finally:
+            with protected():
+                stack.close()
+                if base is not None:
+                    shutil.rmtree(base)
     print(f"Results: {'FAILED ' + ', '.join(FAILURES) if FAILURES else 'all passed'}")
     return 1 if FAILURES else 0
 
