@@ -42,6 +42,11 @@ runner owns a foreground tmux server. Its clients cannot start a replacement.
 Run the Python suites as separate processes so the Linux child reaper owns
 only the current suite's descendants.
 
+`python3 tests/fixture-tools.py` checks that a wrapper script can load a
+sibling helper without finding itself again on the private PATH. It also
+checks that a client exiting before the ET command runs reports its status
+and terminal output, even when the exit status is zero.
+
 `tests/native-targets.py` exercises literal targeting and lifecycle races on
 private tmux sockets. `tests/target-completion.py` sends real Tab keystrokes
 through Bash and Zsh and checks the resulting arguments. The Python tests use
