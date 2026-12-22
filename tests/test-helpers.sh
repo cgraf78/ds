@@ -44,6 +44,13 @@ fi
 TEST_SUITE_TMP_BASE="${TEST_SUITE_TMP_BASE%/}"
 TEST_SUITE_TMP_ROOT=""
 TEST_PID_LEDGER=""
+TEST_SOCKET_DIR=""
+TEST_TMUX=""
+TEST_PYTHON=$(command -v python3 || :)
+TEST_PROCESSES="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fixture_processes.py"
+TEST_TMUX_SOCKETS=()
+TEST_PENDING_SIGNAL=0
+TEST_REGISTERING=1
 
 # ---------------------------------------------------------------------------
 # Assertions
@@ -173,14 +180,6 @@ _tmpdir() {
   return 1
 }
 
-if ! _init_test_suite_root; then
-  printf '%s\n' "cannot create private test-suite temporary root" >&2
-  if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
-    return 1
-  fi
-  exit 1
-fi
-
 _init_test_pid_ledger() {
   local old_umask
   TEST_PID_LEDGER="$TEST_SUITE_TMP_ROOT/process-ledger"
@@ -196,13 +195,77 @@ _init_test_pid_ledger() {
   export DS_TEST_PID_LEDGER="$TEST_PID_LEDGER"
 }
 
-if ! _init_test_pid_ledger; then
-  printf '%s\n' "cannot create private test process ledger" >&2
-  if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+_test_signal() {
+  if ((TEST_REGISTERING)); then
+    ((TEST_PENDING_SIGNAL)) || TEST_PENDING_SIGNAL=$1
+    return 0
+  fi
+  exit "$1"
+}
+
+# Defer cancellation until the ledger records the new job.
+_start_test_job() {
+  TEST_REGISTERING=1
+  "$@" </dev/null >/dev/null 2>&1 &
+  TEST_JOB=$!
+  if ! _track_test_pid "$TEST_JOB"; then
+    # The job table is still authoritative if the identity probe failed.
+    if jobs -p | grep -Fxq "$TEST_JOB"; then
+      kill -KILL "$TEST_JOB" 2>/dev/null || :
+      wait "$TEST_JOB" 2>/dev/null || :
+    fi
+    _test_registered
     return 1
   fi
-  exit 1
-fi
+  _test_registered
+}
+
+_test_registered() {
+  TEST_REGISTERING=0
+  ((TEST_PENDING_SIGNAL == 0)) || exit "$TEST_PENDING_SIGNAL"
+}
+
+# Keep Unix socket paths short even when TMPDIR is long on macOS.
+_test_socket_dir() {
+  TEST_REGISTERING=1
+  TEST_SOCKET_DIR=$(mktemp -d /tmp/dsal.XXXXXX)
+  CLEANUP_DIRS+=("$TEST_SOCKET_DIR")
+  _test_registered
+}
+
+_test_tmux_socket() {
+  [[ -n "$TEST_SOCKET_DIR" ]] || _test_socket_dir
+  TEST_TMUX=$1
+  TEST_TMUX_SOCKET=$TEST_SOCKET_DIR/$2
+  TEST_TMUX_SOCKETS+=("$TEST_TMUX_SOCKET")
+}
+
+_stop_test_tmux() {
+  local sock=$1 pid deadline=$((SECONDS + 5))
+  [[ -S "$sock" ]] || return 0
+  if [[ -n "$TEST_PYTHON" ]]; then
+    # A bare return inside an EXIT trap can inherit the original signal status.
+    "$TEST_PYTHON" -I "$TEST_PROCESSES" "$TEST_TMUX" "$sock" || return 1
+    return 0
+  fi
+  # The robustness suite can also run without Python. Keep the control
+  # client itself waitable even if the server stops reading its socket.
+  "$TEST_TMUX" -S "$sock" -f /dev/null kill-server >/dev/null 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((SECONDS >= deadline)); then
+      if jobs -p | grep -Fxq "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || :
+      fi
+      wait "$pid" 2>/dev/null || :
+      printf 'test cleanup: tmux did not stop on %s\n' "$sock" >&2
+      return 1
+    fi
+    sleep 0.02
+  done
+  wait "$pid" || return 1
+  rm -f -- "$sock"
+}
 
 _test_pid_identity() {
   local pid="$1" target="$2" weekday month day clock year extra
@@ -422,8 +485,8 @@ _wait_for_test_pid_exit() {
 }
 
 _cleanup_test_pids() {
-  local index attempt pid any_live job_pid snapshot_status=0
-  _ingest_test_pid_ledger || return 1
+  local index attempt pid any_live snapshot_status=0
+  _ingest_test_pid_ledger || snapshot_status=1
   if _snapshot_test_forest "${CLEANUP_PIDS[@]+"${CLEANUP_PIDS[@]}"}"; then
     _record_test_tree
   else
@@ -451,12 +514,15 @@ _cleanup_test_pids() {
     _test_tracked_pid_still_live "$pid" || continue
     kill -KILL "$pid" 2>/dev/null || true
   done
-  _test_ps_output_file || return 1
-  jobs -pr >"$TEST_PS_FILE"
-  while IFS= read -r job_pid; do
-    [[ "$job_pid" =~ ^[0-9]+$ ]] || continue
-    wait "$job_pid" 2>/dev/null || true
-  done <"$TEST_PS_FILE"
+  # Bash reaps completed jobs itself. Never wait indefinitely for an
+  # unrelated job or a PID which has since changed owners.
+  for ((index = 0; index < ${#CLEANUP_PIDS[@]}; index++)); do
+    pid=${CLEANUP_PIDS[index]}
+    if ! _wait_for_test_pid_exit "$pid" "${CLEANUP_PID_IDENTITIES[index]}"; then
+      printf 'test cleanup: surviving process %s\n' "$pid" >&2
+      snapshot_status=1
+    fi
+  done
   CLEANUP_PIDS=()
   CLEANUP_PID_IDENTITIES=()
   return "$snapshot_status"
@@ -478,14 +544,23 @@ _terminate_test_tree() {
 }
 
 _cleanup() {
-  local rc=$? cleanup_rc=0
-  trap - EXIT HUP INT TERM
+  local rc=$? cleanup_rc=0 sock
+  trap - EXIT
+  trap '' HUP INT TERM
   _cleanup_test_pids || cleanup_rc=1
+  for sock in "${TEST_TMUX_SOCKETS[@]+"${TEST_TMUX_SOCKETS[@]}"}"; do
+    _stop_test_tmux "$sock" || cleanup_rc=1
+  done
+  if ((cleanup_rc)); then
+    printf 'test cleanup failed, retaining %s\n' "$TEST_SUITE_TMP_ROOT" >&2
+    ((rc)) || rc=1
+    return "$rc"
+  fi
   for d in "${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}"; do
-    rm -rf "$d"
+    rm -rf "$d" || cleanup_rc=1
   done
   for d in "${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}"; do
-    rm -f "$d"
+    rm -f "$d" || cleanup_rc=1
   done
   if [[ -n "$TEST_SUITE_TMP_ROOT" &&
     "$TEST_SUITE_TMP_ROOT" == "$TEST_SUITE_TMP_BASE"/ds-test-suite.* ]]; then
@@ -501,9 +576,14 @@ _cleanup() {
   return "$rc"
 }
 trap '_cleanup || exit "$?"' EXIT
-trap '_cleanup || :; exit 129' HUP
-trap '_cleanup || :; exit 130' INT
-trap '_cleanup || :; exit 143' TERM
+trap '_test_signal 129' HUP
+trap '_test_signal 130' INT
+trap '_test_signal 143' TERM
+if ! _init_test_suite_root || ! _init_test_pid_ledger; then
+  printf '%s\n' "cannot initialize private test suite" >&2
+  return 1 2>/dev/null || exit 1
+fi
+_test_registered
 
 # ---------------------------------------------------------------------------
 # Common test setup

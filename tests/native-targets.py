@@ -9,12 +9,14 @@ import tempfile
 import time
 import unittest
 
+from fixture_processes import FixtureCase, run_tests, stop_tmux
+
 DS = pathlib.Path(__file__).resolve().parents[1] / "bin" / "ds"
 TMUX = shutil.which("tmux")
 
 
 @unittest.skipUnless(TMUX, "tmux is unavailable")
-class NativeTargets(unittest.TestCase):
+class NativeTargets(FixtureCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="ds-native-", dir="/tmp")
         self.addCleanup(self.tmp.cleanup)
@@ -38,7 +40,7 @@ class NativeTargets(unittest.TestCase):
             "PROBE_TMUX": TMUX,
             "PROBE_SOCKET": str(self.socket),
         }
-        self.addCleanup(self.tmux, "kill-server", check=False)
+        self.addCleanup(stop_tmux, TMUX, self.socket)
         shim = root / "bin" / "tmux"
         shim.write_text(
             """#!/bin/sh
@@ -395,4 +397,4 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
 
 
 if __name__ == "__main__":
-    unittest.main()
+    run_tests()

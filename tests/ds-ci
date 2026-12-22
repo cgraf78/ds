@@ -33,6 +33,7 @@ if command -v python3 >/dev/null 2>&1; then
   python3 tests/herdr-remote.py
   python3 tests/native-targets.py
   python3 tests/target-completion.py
+  python3 tests/fixture-cleanup.py
   # Live OpenSSH, tmux, and (when installed) ET and Herdr; skips without sshd.
   python3 tests/agent-link-e2e.py
 fi
