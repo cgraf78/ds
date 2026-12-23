@@ -183,19 +183,17 @@ _usage() {
 
 # --- Shell selection ---
 
-# Succeed if a program that started ds is a shell it can open sessions with.
+# Succeed for the name of a shell that ds can open sessions with.
 _is_shell_name() {
   case "$1" in
-    bash | zsh | fish | sh | dash | ash | ksh | ksh93 | mksh | csh | tcsh) return 0 ;;
+    bash | zsh | fish | sh | dash | ash | ksh | ksh93 | mksh | oksh | yash | csh | tcsh | nu) return 0 ;;
   esac
-  # Whatever the user logs in with is a shell too.
-  local login="${SHELL:-}"
-  [[ -n "$1" && "$1" == "${login##*/}" ]]
+  return 1
 }
 
 # Name the shell to use here and on a remote host: the one that started ds,
-# or the login shell when another program did. A script counts as another
-# program, because ps names it after its file.
+# or the login shell when another program did. That includes a script that ps
+# names after its file.
 _shell_name() {
   local shell="${DS_SHELL_NAME:-}"
   local parent=""
