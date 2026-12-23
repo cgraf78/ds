@@ -260,6 +260,54 @@ _assert_eq "char: shell-name falls back to SHELL basename" "fish" \
 _assert_eq "char: shell-name defaults to bash" \
   "$(PATH="$_char_no_ps_bin" SHELL='' _shell_name)" "bash"
 
+# A program that is not a shell can start ds. Taking its name for a shell ran
+# `timeout -lc ...` on the remote host and made it a new session's login shell.
+# A link to Bash gives ps any parent name on every platform.
+_char_parent_bin=$(_tmpdir)/char-parents
+mkdir -p "$_char_parent_bin"
+for _char_parent in runner zsh customsh; do
+  ln -s "$BASH" "$_char_parent_bin/$_char_parent"
+done
+
+# Print the remote command that ds sends when PARENT starts it.
+_remote_command_from() {
+  local parent="$1" login="$2"
+  : >"$REMOTE_LOG"
+  # The trailing status keeps Bash from replacing itself with ds.
+  # shellcheck disable=SC2016 # The parent expands these.
+  env -u DS_SHELL_NAME -u DS_SOURCED SHELL="$login" PATH="$_char_parent_bin:$PATH" \
+    "$parent" -c '"$1" -l server1; exit $?' parent "$SCRIPT_DIR/../bin/ds" >/dev/null 2>&1 ||
+    printf 'ds failed\n'
+  cat "$REMOTE_LOG"
+}
+
+_char_remote=$(_remote_command_from runner /bin/zsh)
+_assert_contains "shell-name: a non-shell parent uses the login shell remotely" \
+  "DS_SHELL_NAME=zsh zsh -lc" "$_char_remote"
+_assert_not_contains "shell-name: a non-shell parent is not sent to the host" \
+  "runner" "$_char_remote"
+_assert_contains "shell-name: a non-shell parent without SHELL uses bash" \
+  "server1 NO_MUX=1 NO_TMUX=1 DS_SHELL_NAME=bash bash -lc" "$(_remote_command_from runner '')"
+_assert_contains "shell-name: a parent shell wins over the login shell" \
+  "DS_SHELL_NAME=zsh zsh -lc" "$(_remote_command_from zsh /bin/bash)"
+_assert_contains "shell-name: a parent that is the login shell counts as a shell" \
+  "DS_SHELL_NAME=customsh customsh -lc" "$(_remote_command_from customsh /opt/bin/customsh)"
+if [[ -n "$REAL_PYTHON3" ]]; then
+  : >"$REMOTE_LOG"
+  env -u DS_SHELL_NAME -u DS_SOURCED SHELL=/bin/bash "$REAL_PYTHON3" -c \
+    'import subprocess, sys; sys.exit(subprocess.run([sys.argv[1], "-l", "server1"]).returncode)' \
+    "$SCRIPT_DIR/../bin/ds" >/dev/null 2>&1 || true
+  _assert_contains "shell-name: Python starts a remote list through bash" \
+    "server1 NO_MUX=1 NO_TMUX=1 DS_SHELL_NAME=bash bash -lc" "$(cat "$REMOTE_LOG")"
+fi
+# The same name becomes the login shell of a session created here.
+# shellcheck disable=SC2016 # The child expands these.
+_assert_eq "shell-name: a non-shell parent is not a local login shell" \
+  "exec $BASH -l" "$(
+    env -u DS_SHELL_NAME DS_SOURCED=1 SHELL="$BASH" BASH_REAL="$BASH" PATH="$_char_parent_bin:${BASH%/*}:$PATH" \
+      runner -c '"$BASH_REAL" -c ". \"\$1\"; _shell_login_cmd" ds "$1"; exit $?' parent "$SCRIPT_DIR/../bin/ds"
+  )"
+
 # Window-option detection must work on tmux without -q (3.6 rejects the
 # flag, which used to fail reconciliation and leave the marker unset).
 export MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT=" custom "

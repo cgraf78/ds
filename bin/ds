@@ -183,6 +183,17 @@ _usage() {
 
 # --- Shell selection ---
 
+# Succeed for the name of a shell that ds can open sessions with.
+_is_shell_name() {
+  case "$1" in
+    bash | zsh | fish | sh | dash | ash | ksh | ksh93 | mksh | oksh | yash | csh | tcsh | nu) return 0 ;;
+  esac
+  return 1
+}
+
+# Name the shell to use here and on a remote host: the one that started ds,
+# or the login shell when another program did. That includes a script that ps
+# names after its file.
 _shell_name() {
   local shell="${DS_SHELL_NAME:-}"
   local parent=""
@@ -200,7 +211,9 @@ _shell_name() {
       _DS_SHELL_PARENT_PPID=$PPID
       _DS_SHELL_PARENT_NAME=$parent
     fi
-    [[ -n "$parent" ]] && shell="$parent"
+    if _is_shell_name "$parent"; then
+      shell="$parent"
+    fi
   fi
 
   if [[ -z "$shell" && -n "${SHELL:-}" ]]; then
