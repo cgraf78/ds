@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   matrix:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@0daa368807ba811b31d60bda5a7e8d363fc8710c
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -42,7 +42,7 @@ jobs:
           path: .ci-deps/termnav
           persist-credentials: false
       - name: Install pinned WezTerm
-        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@0daa368807ba811b31d60bda5a7e8d363fc8710c
+        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
         with:
           matrix-name: Ubuntu
           profiles: wezterm-pinned
