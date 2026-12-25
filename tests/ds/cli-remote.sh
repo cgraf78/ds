@@ -608,6 +608,10 @@ _assert_login_end() {
       "ds: the login session ended with status $status; this is a plain shell" "$(cat "$attach_probe_err")"
   done
 
+  # A hang-up, for example tmux's `detach-client -P`, still closes the login.
+  _attach_probe_run "" "${login_env[@]}" DS_STUB_STATUS=129 "${interactive[@]}" "$program" "$label" "$init_file"
+  _assert_eq "ds init $label: a hang-up ends the login" "" "$(cat "$attach_probe_out")"
+
   # A failed handoff must not continue into the auto-attach of another session.
   : >"$handoff_log"
   printf '%s\n' :work >"$file"
@@ -626,20 +630,39 @@ _assert_login_end() {
   _assert_eq "ds init $label: a login ends without other programs on PATH" "ds --mux tmux :ds|" \
     "$(cat "$handoff_log")|$(cat "$attach_probe_out")"
   if [[ -n "$REAL_PYTHON3" ]]; then
-    local home
+    # A real login shell. The system profile may reset PATH, so the startup
+    # file sets it. A login that stays then exits with 7, which does run the
+    # logout files, so their silence after a normal end means something.
+    local home rc
     home=$(_tmpdir)
-    cp "$init_file" "$home/.zshrc"
-    cp "$init_file" "$home/.bash_profile"
+    {
+      printf 'PATH=%q:/usr/bin:/bin\n' "$login_end_bin"
+      cat "$init_file"
+      printf 'exit 7\n'
+    } | tee "$home/.zshrc" >"$home/.bash_profile"
     printf 'echo LOGOUT-FILE-RAN\n' | tee "$home/.zlogout" >"$home/.bash_logout"
-    for status in 0 1; do
+    # Ubuntu's system zshrc runs compinit, which asks about unsafe folders.
+    echo 'skip_global_compinit=1' >"$home/.zshenv"
+    for status in 0 1 INT; do
+      rc=0
+      : >"$handoff_log"
       out=$(/usr/bin/env "${attach_probe_env[@]}" "${login_env[@]}" HOME="$home" ZDOTDIR="$home" DS_STUB_STATUS="$status" \
-        PATH="$login_end_bin:/usr/bin:/bin" "$REAL_PYTHON3" -I "$SCRIPT_DIR/pty-login.py" --timeout 10 "" -- \
-        "$shell_path" -l 2>&1) || true
-      if ((status == 0)); then
-        _assert_not_contains "ds init $label: the end of a login runs no logout files" LOGOUT-FILE-RAN "$out"
+        "$REAL_PYTHON3" -I "$SCRIPT_DIR/pty-login.py" --timeout 10 "" -- "$shell_path" -l 2>&1) || rc=$?
+      _assert_eq "ds init $label: a login shell opens its session (status $status)" "ds --mux tmux :ds" "$(cat "$handoff_log")"
+      if [[ "$status" == 0 ]]; then
+        _assert_eq "ds init $label: a normal end closes the login with status 0" 0 "$rc"
+        _assert_not_contains "ds init $label: a normal end runs no logout files" LOGOUT-FILE-RAN "$out"
         _assert_not_contains "ds init $label: a normal end leaves the terminal alone" $'\e[?1047l' "$out"
       else
-        _assert_contains "ds init $label: a failed session resets the terminal" $'\e[?1047l' "$out"
+        # INT is Ctrl-C while ds still starts. The shell must go on with the
+        # rest of its startup file, which ends in `exit 7`.
+        _assert_eq "ds init $label: a failed session leaves the login running (status $status)" 7 "$rc"
+        _assert_contains "ds init $label: a login that stayed runs its logout files" LOGOUT-FILE-RAN "$out"
+        _assert_contains "ds init $label: a failed session resets the terminal (status $status)" \
+          $'\e[?1047l' "$out"
+        # With extended keys left on, Ctrl-C only types text into the shell.
+        _assert_contains "ds init $label: a failed session resets the keyboard (status $status)" \
+          $'\e[>4m\e[=0u\e>' "$out"
       fi
     done
   fi
@@ -647,7 +670,11 @@ _assert_login_end() {
 
 login_end_bin=$(_tmpdir)
 # shellcheck disable=SC2016 # Expands inside the stub.
-printf '#!%s\nprintf "ds %%s\\n" "$*" >>"$DS_HANDOFF_LOG"\nexit "${DS_STUB_STATUS:-0}"\n' "$BASH" >"$login_end_bin/ds"
+{
+  printf '#!%s\nprintf "ds %%s\\n" "$*" >>"$DS_HANDOFF_LOG"\n' "$BASH"
+  # A terminal sends Ctrl-C to the login shell and to ds alike.
+  printf '[[ "${DS_STUB_STATUS:-0}" != INT ]] || kill -INT "$PPID" "$$"\nexit "${DS_STUB_STATUS:-0}"\n'
+} >"$login_end_bin/ds"
 printf '#!%s\nexit 0\n' "$BASH" >"$login_end_bin/tmux"
 chmod +x "$login_end_bin/ds" "$login_end_bin/tmux"
 

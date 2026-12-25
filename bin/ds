@@ -441,7 +441,7 @@ _emit_init_opt_out_comment() {
 # Logins that must not enter a multiplexer: NO_MUX=1 (or the older name
 # NO_TMUX=1) in the environment, or a complete input line already queued on
 # the terminal. ET --command types its command into the pty (and recent ET
-# sets SSH_TTY), so exec'ing ds would feed that line to tmux as keystrokes.
+# sets SSH_TTY), so opening ds would feed that line to tmux as keystrokes.
 # The builtin probe consumes nothing and, in canonical mode, ignores a
 # partial line; Enter, Ctrl-D, or a pasted line
 # during a slow login also counts, as does stdin at EOF (not a terminal).
@@ -467,17 +467,23 @@ INIT_EOF
 # `exec`, because `exit` would run logout files: `exec ds` never ran those, and
 # some clear the caller's screen.
 #
+# Status 129 closes it too: that is a hang-up, which `detach-client -P` in tmux
+# asks for.
+#
 # Any other status leaves the login in its normal shell. A client that was
-# killed can leave its terminal modes behind, so undo those first: 1047 leaves
-# the alternate screen without moving the cursor over ds's own error. The
+# killed, or lost its server, leaves its terminal modes behind, so undo what
+# tmux and Herdr set: 1047 leaves the alternate screen without moving the
+# cursor over ds's own error, and the extended keys (`>4m`, `=0u`) would make
+# Ctrl-C plain text. Ctrl-C while ds starts must end ds alone. Without the
+# trap, the shell also drops the rest of its startup files. The
 # exported marker makes this one attempt per login: no auto-attach after a
 # failed handoff, which would open a different session, and none in shells
 # started from this one. ds clears it, so no server hands it to its panes.
+# shellcheck disable=SC2016 # Emitted shell code expands at login.
 _emit_init_login() {
   local close
   # Neither may depend on PATH alone. An interactive shell survives a failed
   # `exec`; zsh then exits with its remaining startup and logout files off.
-  # shellcheck disable=SC2016 # Emitted shell code expands at login.
   case "$1" in
     bash) close='BASH_ENV= exec "$BASH" -c :' ;;
     zsh) close='exec true 2>/dev/null; unsetopt rcs; exit 0' ;;
@@ -487,18 +493,24 @@ _emit_init_login() {
 # Open this login's session. A session that cannot open or ends with an error
 # leaves a normal shell; otherwise the login ends with the session.
 _ds_login() {
-    local _ds_modes _ds_status
+    local _ds_modes _ds_status=0 _ds_traps
     _ds_modes=$(command stty -g 2>/dev/null) || _ds_modes=
 INIT_EOF
-  printf '    if DS_SHELL_NAME=%s command ds --mux tmux "$@"; then\n        %s\n' "$1" "$close"
+  # Children get the default action back for a trapped signal, unlike for an
+  # ignored one. zsh restores the user's own traps when the function returns.
+  case "$1" in
+    bash) printf '    _ds_traps=$(trap -p INT QUIT)\n' ;;
+    zsh) printf '    setopt localoptions localtraps\n' ;;
+  esac
+  printf '    trap : INT QUIT\n    DS_SHELL_NAME=%s command ds --mux tmux "$@" || _ds_status=$?\n' "$1"
+  [[ "$1" != bash ]] || printf '    trap - INT QUIT\n    eval "$_ds_traps"\n'
+  printf '    if [[ "$_ds_status" == 0 || "$_ds_status" == 129 ]]; then\n        %s\n    fi\n' "$close"
   cat <<'INIT_EOF'
-    else
-        _ds_status=$?
-    fi
     export _DS_LOGIN_FAILED=1
     if [[ -t 1 ]]; then
         [[ -z "$_ds_modes" ]] || command stty "$_ds_modes" 2>/dev/null || :
-        printf '\033[?1047l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?2004l\033[?25h\033[0m\r'
+        printf '\033[?%s' 1047l 1000l 1002l 1003l 1004l 1006l 1015l 1l 2004l 2026l 2031l 7h 25h
+        printf '\033[>4m\033[=0u\033>\033[0m\r'
     fi
     printf 'ds: the login session ended with status %s; this is a plain shell\n' "$_ds_status" >&2
 }
