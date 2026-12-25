@@ -22,6 +22,9 @@ export HOME="$TEST_HOME"
 unset XDG_CONFIG_HOME
 unset XDG_STATE_HOME
 unset DOTFILES_MUX HERDR_ENV HERDR_PANE_ID HERDR_SESSION HERDR_SOCKET_PATH
+# A startup file of the caller could put its own directory before the stand-ins,
+# and a test would then reach the real tmux or upterm.
+unset BASH_ENV ENV
 # The caller's agent must not steer these tests: the agent link has its own
 # suite (agent-link-test), which runs with controlled agents.
 unset SSH_AUTH_SOCK

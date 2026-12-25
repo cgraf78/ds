@@ -2838,6 +2838,9 @@ _upterm_share_start_locked() {
     return 1
   }
 
+  # Without a terminal `read` never runs. Clear the answer before each question,
+  # so that neither the environment nor an earlier one can stand in for a yes.
+  local answer=""
   if [[ -z "${DS_UPTERM_GITHUB_USER:-}" && -z "${DS_UPTERM_AUTHORIZED_KEYS:-}" ]]; then
     echo "" >&2
     echo "  WARNING: No github-user or authorized-keys set. Anyone with" >&2
@@ -2914,6 +2917,7 @@ _upterm_share_start_locked() {
     echo "  WARNING: Connecting to '$DS_UPTERM_HOST' without host key" >&2
     echo "  verification. Set known-hosts in share-upterm.conf to fix." >&2
     echo "" >&2
+    answer=""
     read -r -p "  Skip host key check? [y/N] " answer </dev/tty
     if [[ "$answer" != [yY] ]]; then
       echo "ds: aborted — set known-hosts in $CONF_DIR/share-upterm.conf" >&2

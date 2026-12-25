@@ -2287,6 +2287,116 @@ else
   _pass "unshare: watcher process killed"
 fi
 
+# --- Access: who may join a share ---
+# The stand-in accepts any arguments, so a lost restriction shows only here.
+_share_access_out=$(_tmpdir)/share.out
+# Share once and leave the arguments of `upterm host` in _share_access_args.
+# In a subshell, because a missing session exits the whole command. A question
+# that should not come up fails instead of waiting at the developer's terminal.
+_share_access_start() {
+  _reset_tmux_log
+  _share_access_rc=0
+  (
+    # shellcheck disable=SC2162,SC2329 # _share_start asks through read -r.
+    read() { [[ "$*" != *'[y/N]'* ]] && builtin read "$@"; }
+    MOCK_UPTERM_SLEEP=60 _do_share
+  ) >"$_share_access_out" 2>&1 </dev/null || _share_access_rc=$?
+  _share_access_args=$(grep '^upterm host ' "$TMUX_LOG" || true)
+}
+export MOCK_SESSIONS="ds"
+SESSION="ds"
+_share_access_ttl=$(_tmpdir)/ttl
+_share_access_watcher=$(declare -f _upterm_start_ttl_watcher)
+# shellcheck disable=SC2329 # A successful share starts the watcher.
+_upterm_start_ttl_watcher() { printf '%s\n' "$1" >"$_share_access_ttl"; }
+DS_UPTERM_SHARE_TTL="" DS_UPTERM_GITHUB_USER="testuser" DS_UPTERM_AUTHORIZED_KEYS="" \
+  _share_access_start
+eval "$_share_access_watcher"
+_assert_file_content "share access: a share expires after an hour by default" \
+  3600 "$_share_access_ttl"
+_assert_exit "share access: sharing with a GitHub user succeeds" 0 "$_share_access_rc"
+_assert_contains "share access: only the GitHub user may join" \
+  " --github-user testuser " "$_share_access_args"
+_assert_not_contains "share access: no key file without the setting" \
+  "--authorized-keys" "$_share_access_args"
+
+# Killing a shared session must end its share. The real command runs, because it
+# has to load the plugin for that by itself.
+_share_access_kill() {
+  local option="$1"
+  shift
+  _reset_tmux_log
+  _share_access_rc=0
+  env -u DS_SOURCED -u DS_SHARE_VIA -u TMUX MOCK_DS_MANAGED=ds \
+    "$BASH" "$SCRIPT_DIR/../bin/ds" "$option" "$@" >"$_share_access_out" 2>&1 </dev/null ||
+    _share_access_rc=$?
+  _assert_exit "share access: ds $option on a shared session succeeds" 0 "$_share_access_rc"
+  _assert_contains "share access: ds $option kills the session" "kill-session" "$(_tmux_log)"
+  _assert_contains "share access: ds $option ends the share" \
+    "stopped sharing" "$(<"$_share_access_out")"
+  _assert_file_missing "share access: ds $option leaves no share" \
+    "$(_upterm_known_hosts_owner_file)"
+}
+_share_access_kill -k :ds
+
+DS_UPTERM_SHARE_TTL=0 DS_UPTERM_GITHUB_USER="" DS_UPTERM_AUTHORIZED_KEYS="$TEST_HOME/team keys" \
+  _share_access_start
+_assert_exit "share access: sharing with a key file succeeds" 0 "$_share_access_rc"
+_assert_contains "share access: only the key file's owners may join" \
+  " --authorized-keys $TEST_HOME/team keys " "$_share_access_args"
+_assert_not_contains "share access: no GitHub user without the setting" \
+  "--github-user" "$_share_access_args"
+_share_access_kill --killall
+# Leave nothing running for the later suites when a check above failed.
+_share_stop ds >/dev/null 2>&1 || true
+
+# Without a restriction only an explicit yes at a terminal may start a share.
+# The real command runs, as the question reads the controlling terminal.
+_share_access_warning="Anyone with"
+_share_access_settings=()
+_share_access_ask() {
+  local desc="$1" expected_rc="$2" expected_share="$3"
+  shift 3
+  _reset_tmux_log
+  _share_access_rc=0
+  env -u DS_SOURCED -u DS_UPTERM_GITHUB_USER -u DS_UPTERM_AUTHORIZED_KEYS -u TMUX \
+    DS_SHARE_VIA=upterm DS_STATE_DIR="$_share_access_state" DS_UPTERM_SHARE_TTL=0 \
+    DS_UPTERM_KNOWN_HOSTS="" DS_UPTERM_HOST="" DS_UPTERM_PUSH="" DS_UPTERM_PID_FILE="" \
+    DS_SHARE_INFO_FILE="" "${_share_access_settings[@]+"${_share_access_settings[@]}"}" \
+    "$REAL_PYTHON3" -I "$@" >"$_share_access_out" 2>&1 </dev/null ||
+    _share_access_rc=$?
+  _assert_exit "share access: $desc: exit status" "$expected_rc" "$_share_access_rc"
+  _assert_contains "share access: $desc: warns" \
+    "$_share_access_warning" "$(<"$_share_access_out")"
+  _assert_eq "share access: $desc: shares started" \
+    "$expected_share" "$(grep -c '^upterm host ' "$TMUX_LOG" || true)"
+}
+if [[ -n "$REAL_PYTHON3" ]]; then
+  _share_access_state=$(_tmpdir)
+  _share_access_ds=("$BASH" "$SCRIPT_DIR/../bin/ds" --share :ds)
+  _share_access_pty=("$SCRIPT_DIR/pty-login.py" --timeout 30)
+  _share_access_ask "no terminal" 1 0 -c \
+    'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "${_share_access_ds[@]}"
+  answer=y _share_access_ask "no terminal, answer=y in the environment" 1 0 -c \
+    'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "${_share_access_ds[@]}"
+  _share_access_ask "just Enter" 1 0 "${_share_access_pty[@]}" $'\n' -- "${_share_access_ds[@]}"
+  _assert_contains "share access: just Enter: says how to restrict the share" \
+    "set github-user or authorized-keys" "$(<"$_share_access_out")"
+  _share_access_ask "no" 1 0 "${_share_access_pty[@]}" $'n\n' -- "${_share_access_ds[@]}"
+  _share_access_ask "another letter" 1 0 "${_share_access_pty[@]}" $'x\n' -- "${_share_access_ds[@]}"
+  _share_access_ask "yes" 0 1 "${_share_access_pty[@]}" $'y\n' -- "${_share_access_ds[@]}"
+  # Its share outlives the command, and `ds` asks nothing while one runs.
+  DS_STATE_DIR="$_share_access_state" DS_UPTERM_PID_FILE="" _share_stop ds >/dev/null 2>&1 || true
+  # The other question: a server of one's own without a known key.
+  _share_access_warning="without host key"
+  _share_access_settings=(DS_UPTERM_HOST=relay.example:22 DS_UPTERM_GITHUB_USER=testuser)
+  answer=y _share_access_ask "unknown server, answer=y in the environment" 1 0 -c \
+    'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "${_share_access_ds[@]}"
+  DS_STATE_DIR="$_share_access_state" DS_UPTERM_PID_FILE="" _share_stop ds >/dev/null 2>&1 || true
+else
+  echo "  SKIP: python3 not installed (share access question)"
+fi
+
 # Reset sharing vars for remaining tmux tests
 # shellcheck disable=SC2034  # sourced helpers read these globals dynamically.
 DS_SHARE_VIA=""
