@@ -105,6 +105,7 @@ class CompletionTest(FixtureCase):
             (root / "sessions.json").write_text(json.dumps(sessions))
             config = root / "config" / "ds"
             config.mkdir(parents=True)
+            # Leftovers of removed profiles must not be offered as names.
             (config / "profile.conf").write_text("dataprofile window echo\n")
             (config / "profile-scriptprofile.sh").touch()
             (config / "connect.conf").write_text(
@@ -237,7 +238,7 @@ class CompletionTest(FixtureCase):
                     ],
                 )
 
-    def test_profiles_require_colon_and_hosts_do_not(self) -> None:
+    def test_hosts_need_no_colon_and_profile_files_are_ignored(self) -> None:
         for shell in ("bash", "zsh"):
             with self.subTest(shell=shell):
                 self.assertEqual(
@@ -256,8 +257,8 @@ class CompletionTest(FixtureCase):
                         ],
                     ),
                     [
-                        [":dataprofile"],
-                        [":scriptprofile"],
+                        [":datapro"],
+                        [":scriptpro"],
                         ["datapro"],
                         ["hostsample"],
                         ["@hostsam"],

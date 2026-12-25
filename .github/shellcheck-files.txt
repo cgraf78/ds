@@ -1,12 +1,9 @@
 # type<TAB>repository-relative path
 # `fixture` records are discovered but intentionally excluded from ShellCheck.
 program	bin/ds
-program	examples/profile-workspace.sh
 program	install.sh
 program	lib/plugins/connect-autossh.sh
 program	lib/plugins/connect-et.sh
-program	lib/plugins/profile-chat.sh
-program	lib/plugins/profile-dev.sh
 program	lib/plugins/share-upterm.sh
 program	scripts/checkout-installer.conf
 program	support/install-checkout.sh
@@ -15,8 +12,8 @@ program	tests/ds-ci
 program	tests/ds-test
 program	tests/ds/cleanup.sh
 program	tests/ds/cli-remote.sh
+program	tests/ds/config.sh
 program	tests/ds/install-ci.sh
-program	tests/ds/profiles.sh
 program	tests/ds/robustness.sh
 program	tests/ds/sessions.sh
 program	tests/ds/setup.sh

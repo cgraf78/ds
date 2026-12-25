@@ -316,12 +316,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
         self.assertEqual(self.tmux("show-options", "-qv", "-t", target, "@ds_managed").stdout, "")
         self.assertNotIn("after-new-window", self.tmux("show-hooks", "-t", target).stdout)
 
-    def test_concurrent_native_creator_does_not_get_profile(self):
-        config = pathlib.Path(self.env["XDG_CONFIG_HOME"]) / "ds"
-        config.mkdir()
-        (config / "profile-race.sh").write_text(
-            '_profile_race() { tmux rename-window -t "$1:" profiled; }\n'
-        )
+    def test_concurrent_native_creator_keeps_its_session(self):
         self.ds(":race", "--no-attach", PROBE_RACE="create")
         self.assertEqual(
             self.tmux("list-windows", "-t", "race", "-F", "#{window_name}").stdout, "native\n"
@@ -387,13 +382,25 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
         self.assertEqual(self.tmux("show-options", "-qv", "-t", target, "@ds_managed").stdout, "")
         self.assertEqual(self.tmux("show-options", "-gqv", "@ds_resurrect_restored_at").stdout, "")
 
-    def test_custom_profile_still_receives_one_positional_name(self):
+    def test_leftover_profile_files_and_dashes_have_no_meaning(self):
         config = pathlib.Path(self.env["XDG_CONFIG_HOME"]) / "ds"
         config.mkdir()
-        (config / "profile-legacy.sh").write_text(
-            '_profile_legacy() { [ "$#" -eq 1 ] && printf "%s\\n" "$1"; }\n'
-        )
-        self.assertEqual(self.ds(":legacy", "--no-attach").stdout, "legacy\n")
+        # ds once ran these files for a session of that name, and for names
+        # that begin with it and a dash.
+        (config / "profile-old.sh").write_text("echo sourced; _profile_old() { echo called; }\n")
+        (config / "profile.conf").write_text("row renamed echo typed\n")
+        for name in ("old", "old-work", "row", "row-work", "dev", "chat"):
+            with self.subTest(name=name):
+                result = self.ds(f":{name}", "--no-attach")
+                self.assertEqual((result.stdout, result.stderr), ("", ""))
+                windows = self.tmux(
+                    "list-panes", "-s", "-t", f"={name}", "-F", "#{window_index} #{window_name}"
+                ).stdout.splitlines()
+                self.assertEqual(len(windows), 1)
+                self.assertNotIn("renamed", windows[0])
+                self.assertEqual(
+                    self.tmux("show-options", "-qv", "-t", f"={name}:", "@ds_managed").stdout, "1\n"
+                )
 
 
 if __name__ == "__main__":

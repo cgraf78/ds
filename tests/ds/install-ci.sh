@@ -348,82 +348,49 @@ _assert_path_missing "installer: rollback removes a newly published manpage" \
 
 _runtime_home=$(_tmpdir)
 _runtime_mock_bin=$(_tmpdir)
-_runtime_tmux_log="$(_tmpdir)/tmux.log"
 mkdir -p "$_runtime_home/.config/ds"
-cat >"$_runtime_mock_bin/tmux" <<'SH'
+# The bundled autossh method shows which plugin tree a command found: without
+# it, ds has no such method and fails before it runs anything.
+cat >"$_runtime_mock_bin/autossh" <<'SH'
 #!/usr/bin/env bash
-printf 'tmux %s\n' "$*" >>"$DS_TEST_TMUX_LOG"
-if [[ "${1:-}" == -u ]]; then
+printf 'autossh %s\n' "$*"
+SH
+chmod +x "$_runtime_mock_bin/autossh"
+_installed_ds() {
+  local home="$1"
   shift
-fi
-case "${1:-}" in
-  # ds confirms the same server and session identity before applying the
-  # installed profile. No sessions exist in the mock before creation.
-  new-session|display-message) printf '%s\n' '12:1234567890:$9' ;;
-esac
-exit 0
-SH
-chmod +x "$_runtime_mock_bin/tmux"
-HOME="$_runtime_home" \
-  PATH="$_runtime_mock_bin:$PATH" \
-  DS_LIB_DIR="" \
-  DS_STATE_DIR="$_runtime_home/.local/state/ds" \
-  DS_SHELL_NAME="bash" \
-  DS_SOURCED="" \
-  DS_TEST_TMUX_LOG="$_runtime_tmux_log" \
-  "$_install_prefix/bin/ds" :dev --no-attach
-_assert_contains "installed symlink loads checkout-owned plugins" \
-  "split-window" "$(cat "$_runtime_tmux_log")"
-
-_curl_runtime_tmux_log="$(_tmpdir)/tmux.log"
-HOME="$_runtime_home" \
-  PATH="$_runtime_mock_bin:$PATH" \
-  DS_LIB_DIR="" \
-  DS_STATE_DIR="$_runtime_home/.local/state/ds" \
-  DS_SHELL_NAME="bash" \
-  DS_SOURCED="" \
-  DS_TEST_TMUX_LOG="$_curl_runtime_tmux_log" \
-  "$_curl_prefix/bin/ds" :dev-curl --no-attach
-_assert_contains "curl-installed symlink loads managed-checkout plugins" \
-  "split-window" "$(cat "$_curl_runtime_tmux_log")"
-
-cat >"$_runtime_home/.config/ds/profile-overlay.sh" <<'SH'
-_profile_overlay() {
-  tmux rename-window -t "$1:1" overlay-fixture
+  HOME="$home" \
+    PATH="$_runtime_mock_bin:$PATH" \
+    DS_LIB_DIR="" \
+    DS_STATE_DIR="$home/.local/state/ds" \
+    DS_SHELL_NAME="bash" \
+    DS_SOURCED="" \
+    "$@" 2>&1
 }
+_assert_contains "installed symlink loads checkout-owned plugins" "autossh -M0" \
+  "$(_installed_ds "$_runtime_home" "$_install_prefix/bin/ds" fixture-host:dev -c autossh)"
+_assert_exit "installed symlink opens a local session" 0 \
+  "$(_installed_ds "$_runtime_home" "$_install_prefix/bin/ds" :dev-work --no-attach >/dev/null && echo 0 || echo 1)"
+_assert_contains "curl-installed symlink loads managed-checkout plugins" "autossh -M0" \
+  "$(_installed_ds "$_runtime_home" "$_curl_prefix/bin/ds" fixture-host:dev -c autossh)"
+
+cat >"$_runtime_home/.config/ds/connect-overlay.sh" <<'SH'
+_connect_overlay() { printf 'overlay-fixture %s\n' "$1"; }
 SH
-: >"$_runtime_tmux_log"
-HOME="$_runtime_home" \
-  PATH="$_runtime_mock_bin:$PATH" \
-  DS_LIB_DIR="" \
-  DS_STATE_DIR="$_runtime_home/.local/state/ds" \
-  DS_SHELL_NAME="bash" \
-  DS_SOURCED="" \
-  DS_TEST_TMUX_LOG="$_runtime_tmux_log" \
-  "$_install_prefix/bin/ds" :overlay --no-attach
-_assert_contains "installed symlink loads an XDG profile overlay" \
-  "rename-window -t overlay:1 overlay-fixture" \
-  "$(cat "$_runtime_tmux_log")"
+_assert_contains "installed symlink loads an XDG plugin overlay" "overlay-fixture fixture-host" \
+  "$(_installed_ds "$_runtime_home" "$_install_prefix/bin/ds" fixture-host:dev -c overlay)"
 
 _package_root=$(_tmpdir)
 _package_home=$(_tmpdir)
-_package_tmux_log="$(_tmpdir)/tmux.log"
-mkdir -p "$_package_root/bin" "$_package_root/lib/ds/plugins" \
-  "$_package_home/.config/ds"
+mkdir -p "$_package_root/bin" "$_package_root/lib/ds/plugins"
 cp "$SCRIPT_DIR/../bin/ds" "$_package_root/bin/ds"
 chmod +x "$_package_root/bin/ds"
-cp "$SCRIPT_DIR/../lib/plugins/profile-dev.sh" \
-  "$_package_root/lib/ds/plugins/profile-dev.sh"
-HOME="$_package_home" \
-  PATH="$_runtime_mock_bin:$PATH" \
-  DS_LIB_DIR="" \
-  DS_STATE_DIR="$_package_home/.local/state/ds" \
-  DS_SHELL_NAME="bash" \
-  DS_SOURCED="" \
-  DS_TEST_TMUX_LOG="$_package_tmux_log" \
-  "$_package_root/bin/ds" :dev --no-attach
-_assert_contains "external package copy retains namespaced plugin discovery" \
-  "split-window" "$(cat "$_package_tmux_log")"
+_assert_not_contains "external package copy without plugins has no autossh method" "autossh -M0" \
+  "$(_installed_ds "$_package_home" "$_package_root/bin/ds" fixture-host:dev -c autossh)"
+cp "$SCRIPT_DIR/../lib/plugins/connect-autossh.sh" \
+  "$_package_root/lib/ds/plugins/connect-autossh.sh"
+_assert_contains "external package copy retains namespaced plugin discovery" "autossh -M0" \
+  "$(_installed_ds "$_package_home" "$_package_root/bin/ds" fixture-host:dev -c autossh)"
 
 _actions_lock="$SCRIPT_DIR/../.github/cgraf78-actions.lock"
 _actions_sha=missing-lock

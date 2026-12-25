@@ -9,15 +9,14 @@
 echo ""
 echo "=== Session naming ==="
 
-# Session name is derived from profile or profile-instance.
-# Default (no session) → "ds" with ds profile.
+# The default session is "ds". Every other name is used as given: a dash has
+# no meaning.
 
 _reset_tmux_log
 export MOCK_SESSIONS=""
 export MOCK_DS_MANAGED=""
 unset MOCK_TMUX_WINDOWS MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT_SET
 SESSION="ds"
-PROFILE="ds"
 _do_session
 log=$(_tmux_log)
 _assert_contains "default → session 'ds'" "new-session -d -s ds" "$log"
@@ -35,7 +34,6 @@ _assert_not_contains "display label does not rename session" "rename-session" "$
 _reset_tmux_log
 export MOCK_DS_MANAGED=""
 SESSION="dev"
-PROFILE="dev"
 _do_session
 log=$(_tmux_log)
 _assert_contains "dev → session 'dev'" "new-session -d -s dev" "$log"
@@ -43,7 +41,6 @@ _assert_contains "dev → session 'dev'" "new-session -d -s dev" "$log"
 _reset_tmux_log
 export MOCK_DS_MANAGED=""
 SESSION="dev-work"
-PROFILE="dev"
 _do_session
 log=$(_tmux_log)
 _assert_contains "dev-work → session 'dev-work'" "new-session -d -s dev-work" "$log"
@@ -51,16 +48,14 @@ _assert_contains "dev-work → session 'dev-work'" "new-session -d -s dev-work" 
 _reset_tmux_log
 export MOCK_DS_MANAGED=""
 SESSION="web-2"
-PROFILE="web"
 _do_session
 log=$(_tmux_log)
 _assert_contains "web-2 → session 'web-2'" "new-session -d -s web-2" "$log"
 
-# Arbitrary name uses ds profile
+# Any other name
 _reset_tmux_log
 export MOCK_DS_MANAGED=""
 SESSION="myproject"
-PROFILE="ds"
 _do_session
 log=$(_tmux_log)
 _assert_contains "myproject → session 'myproject'" "new-session -d -s myproject" "$log"
@@ -227,13 +222,12 @@ rm "$_resurrect_wait_marker"
 
 # The first list-sessions call cannot connect on a true cold start. Creating
 # the bootstrap starts tmux; ds must then detect continuum and wait for the
-# restore hooks before applying a profile.
+# restore hooks before setting the session up.
 _cold_server_file=$(_tmpdir)/server
 _resurrect_begin_marker=$(_tmpdir)/begin
 export MOCK_TMUX_SERVER_FILE="$_cold_server_file"
 export MOCK_RESURRECT_BEGIN_FILE="$_resurrect_begin_marker"
 SESSION="cold"
-PROFILE="dev"
 DS_NO_ATTACH=1
 _reset_tmux_log
 (
@@ -310,7 +304,6 @@ printf '1234567890\n' >"$_resurrect_wait_marker"
 export MOCK_TMUX_SESSION_ROWS=$'other\t$9\t1:$9'
 export MOCK_SESSIONS="other"
 SESSION="dev"
-PROFILE="dev"
 DS_NO_ATTACH=1
 _runtime_dir=$(_tmpdir)
 export XDG_RUNTIME_DIR="$_runtime_dir"
@@ -613,8 +606,6 @@ unset MOCK_TMUX_SESSION_ROWS MOCK_TMUX_WINDOWS
 _reset_tmux_log
 export MOCK_SESSIONS="ds"
 SESSION="ds"
-# shellcheck disable=SC2034 # Sourced ds functions read this global.
-PROFILE="ds"
 unset TMUX 2>/dev/null || true
 unset MOCK_TMUX_WINDOWS MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT MOCK_TMUX_LOCAL_PANE_BORDER_FORMAT_SET
 _do_session
