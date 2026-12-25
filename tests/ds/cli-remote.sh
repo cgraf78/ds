@@ -19,7 +19,7 @@ _assert_contains "usage shows --share" "--share" "$result"
 _assert_contains "usage shows --unshare" "--unshare" "$result"
 _assert_contains "usage shows resurrect integration" "resurrect save FILE" "$result"
 _assert_contains "usage shows resurrect begin hook" "resurrect begin" "$result"
-_assert_contains "usage shows profile-instance" "profile-instance" "$result"
+_assert_not_contains "usage has no profiles left" "profile" "$result"
 
 # ---------------------------------------------------------------------------
 # Tests: Argument parsing (via subprocess)
@@ -92,10 +92,10 @@ unset MOCK_DS_SHELL_NAME
 result=$("$SCRIPT_DIR/../bin/ds" -l 2>&1)
 _assert_contains "ds -l empty: shows message" "no active tmux sessions" "$result"
 
-# Arbitrary name → creates session with ds profile (no error)
+# Any name is only a name
 _reset_tmux_log
 result=$("$SCRIPT_DIR/../bin/ds" :foobar 2>&1 || true)
-_assert_not_contains "ds :foobar: no profile error" "unknown profile" "$result"
+_assert_contains "ds :foobar: creates that session" "-s foobar" "$(_tmux_log)"
 
 # -k with nonexistent session
 result=$("$SCRIPT_DIR/../bin/ds" -k :nosuch 2>&1 || true)
@@ -224,20 +224,12 @@ _assert_contains "ds init bash: handoff age check runs only when a handoff exist
 _assert_contains "ds init bash: handoff TTL is five minutes" '! -mmin -5 2>/dev/null' "$result"
 _assert_contains "ds init bash: emits shared connect config glob" \
   "local connect_config_glob=$(_shell_literal "$_DS_CONNECT_CONFIG_GLOB")" "$result"
-_assert_contains "ds init bash: emits shared profile config glob" \
-  "local profile_config_glob=$(_shell_literal "$_DS_PROFILE_CONFIG_GLOB")" "$result"
-_assert_contains "ds init bash: emits shared profile script glob" \
-  "local profile_script_glob=$(_shell_literal "$_DS_PROFILE_SCRIPT_GLOB")" "$result"
 _assert_contains "ds init bash: emits resolved config directory contract" \
   "local conf_dir=$(_shell_literal "$CONF_DIR")" "$result"
 _assert_contains "ds init bash: emits resolved state handoff contract" \
   "_ds_f=$(_shell_literal "$DS_STATE_DIR/attach-next")" "$result"
 _assert_contains "ds init bash: host completion uses shared connect glob" \
   "_ds_completion_config_files \"\$connect_config_glob\"" "$result"
-_assert_contains "ds init bash: script profile completion uses shared profile glob" \
-  "_ds_completion_config_files \"\$profile_script_glob\"" "$result"
-_assert_contains "ds init bash: data profile completion uses shared profile config glob" \
-  "_ds_completion_config_files \"\$profile_config_glob\"" "$result"
 bash_init_file=$(_tmpdir)/ds-init.bash
 printf '%s\n' "$result" >"$bash_init_file"
 set +e
@@ -760,20 +752,12 @@ _assert_contains "ds init zsh: handoff age check runs only when a handoff exists
   'if [[ -o interactive && -f "$_ds_f" ]] &&' "$result"
 _assert_contains "ds init zsh: emits shared connect config glob" \
   "local connect_config_glob=$(_shell_literal "$_DS_CONNECT_CONFIG_GLOB")" "$result"
-_assert_contains "ds init zsh: emits shared profile config glob" \
-  "local profile_config_glob=$(_shell_literal "$_DS_PROFILE_CONFIG_GLOB")" "$result"
-_assert_contains "ds init zsh: emits shared profile script glob" \
-  "local profile_script_glob=$(_shell_literal "$_DS_PROFILE_SCRIPT_GLOB")" "$result"
 _assert_contains "ds init zsh: emits resolved config directory contract" \
   "local conf_dir=$(_shell_literal "$CONF_DIR")" "$result"
 _assert_contains "ds init zsh: emits resolved state handoff contract" \
   "_ds_f=$(_shell_literal "$DS_STATE_DIR/attach-next")" "$result"
 _assert_contains "ds init zsh: host completion uses shared connect glob" \
   "_ds_completion_config_files \"\$connect_config_glob\"" "$result"
-_assert_contains "ds init zsh: script profile completion uses shared profile glob" \
-  "_ds_completion_config_files \"\$profile_script_glob\"" "$result"
-_assert_contains "ds init zsh: data profile completion uses shared profile config glob" \
-  "_ds_completion_config_files \"\$profile_config_glob\"" "$result"
 if [[ -n "$REAL_ZSH" ]]; then
   zsh_init_file=$(_tmpdir)/ds-init.zsh
   printf '%s\n' "$result" >"$zsh_init_file"
@@ -847,12 +831,6 @@ if [[ -n "$REAL_ZSH" ]]; then
 workhost ssh workhost.example
 dev* ssh wildcard.example
 EOF
-  cat >"$zsh_completion_xdg/ds/profile-dev.sh" <<'EOF'
-_profile_dev() { :; }
-EOF
-  cat >"$zsh_completion_xdg/ds/profile.conf" <<'EOF'
-data echo data
-EOF
   # The inner program is zsh source code; its `$1`, `$@`, and `${...}` forms
   # must be expanded by zsh after Bash passes the generated init file path.
   # shellcheck disable=SC2016
@@ -906,10 +884,6 @@ EOF
     "workhost" "$zsh_completion_output"
   _assert_not_contains "ds init zsh: wildcard host patterns are not completed" \
     "dev*" "$zsh_completion_output"
-  _assert_contains "ds init zsh: dynamic script profile completion expands glob variables" \
-    ":dev" "$zsh_completion_output"
-  _assert_contains "ds init zsh: dynamic data profile completion expands glob variables" \
-    ":data" "$zsh_completion_output"
   _assert_contains "ds init zsh: completes the resurrect command" \
     "resurrect" "$zsh_completion_output"
   _assert_contains "ds init zsh: completes resurrect subcommands" \
@@ -940,39 +914,18 @@ _assert_contains "ds init a host address: rejects remote host" "does not take a 
 export DS_SOURCED=1
 
 # ---------------------------------------------------------------------------
-# Tests: Profile function invocation
+# Tests: Selected shell in a new session
 # ---------------------------------------------------------------------------
 
 echo ""
-echo "=== Profile function invocation ==="
-
-# _do_session calls _profile_<PROFILE> after creating the session.
-# Verify the profile function is actually invoked by checking tmux log
-# for calls that only the profile function would make.
-
-# Define a test profile that makes a distinctive tmux call
-_profile_testprofile() {
-  local session="$1"
-  tmux rename-window -t "$session:1" "TEST_MARKER_${DS_TEST_VAR:-default}"
-}
-
-_reset_tmux_log
-export MOCK_SESSIONS=""
-export MOCK_DS_MANAGED=""
-export DS_TEST_VAR="testval"
-SESSION="testprofile"
-PROFILE="testprofile"
-_do_session
-log=$(_tmux_log)
-_assert_contains "profile function invoked" "TEST_MARKER_testval" "$log"
-unset DS_TEST_VAR
+echo "=== Selected shell in a new session ==="
 
 _reset_tmux_log
 export MOCK_SESSIONS=""
 export MOCK_DS_MANAGED=""
 export DS_SHELL_NAME="zsh"
-# shellcheck disable=SC2034 # _do_session reads both globals.
-SESSION="ds" PROFILE="ds"
+# shellcheck disable=SC2034 # _do_session reads the global.
+SESSION="ds"
 _do_session
 log=$(_tmux_log)
 _assert_contains "selected shell propagates into session" "set-environment -t \$1 DS_SHELL_NAME zsh" "$log"
@@ -1134,11 +1087,10 @@ _run_remote() {
 : >"$REMOTE_LOG"
 : >"$TERMNAV_LOG"
 result=$(DS_SOURCED='' "$SCRIPT_DIR/../bin/ds" server1:myarbitrarysession 2>&1 || true)
-_assert_not_contains "ds arbitrary remote session: no profile error" "unknown profile" "$result"
 _assert_contains "ds arbitrary remote session: reaches SSH" 'SSH_HOST=server1' "$(cat "$REMOTE_LOG")"
 _assert_contains "ds arbitrary remote session: uses navigation provider" $'ssh\n-t\n--\nserver1\n' "$(cat "$TERMNAV_LOG")"
 
-# The native Herdr launcher should bypass ds's tmux profiles and state logic.
+# The native Herdr launcher should bypass ds's tmux setup and state logic.
 herdr_log="$MOCK_BIN/herdr.log"
 export MOCK_HERDR_LOG="$herdr_log"
 export MOCK_HERDR_SHELL_PID=$$
@@ -1230,7 +1182,7 @@ fi
 
 _run_herdr_ds DOTFILES_MUX=herdr "$ds_cli" :dev-work_2
 _assert_exit "Herdr local: preference selects Herdr" 0 "$herdr_rc"
-_assert_eq "Herdr local: keeps full native name without applying tmux profiles" \
+_assert_eq "Herdr local: keeps the full native name" \
   'session attach dev-work_2' "$(cat "$herdr_log")"
 
 _run_herdr_ds "$ds_cli" --mux herdr :help
@@ -1677,7 +1629,7 @@ done
 rm -f "$CONF_DIR"/connect-{plainplug,herdrplug,otherplug,tailfalse,stateplug,roplug,brokenplug,failedprobe}.sh
 rm -f "$CONF_DIR/connect-herdr-test.conf"
 
-# Test SSH remote dispatch (dev profile session)
+# Test SSH remote dispatch
 result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev \
     CONNECT_OVERRIDE=")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
@@ -2258,11 +2210,11 @@ result=$(_run_remote "HOST=server1 ACTION=killall CONNECT_OVERRIDE=")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
 _assert_contains "remote killall: passes --killall" "--killall" "$remote_log"
 
-# Test instance session name passed to remote
+# A name with a dash reaches the remote unchanged
 result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev-work \
     CONNECT_OVERRIDE=")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "remote instance: passes session name" "dev-work" "$remote_log"
+_assert_contains "remote dashed name: passes session name" "dev-work" "$remote_log"
 
 # Test share backend/no-attach passed to remote
 result=$(_run_remote "HOST=server1 ACTION=session SESSION=dev \

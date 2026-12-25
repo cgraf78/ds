@@ -12,9 +12,8 @@
 #        ds resurrect restore [FILE]   restore ds metadata from a snapshot
 #        ds init <bash|zsh>            print shell integration snippet
 #
-# Sessions:    profile name, profile-instance, or any name (e.g., dev, dev-work, myproject)
+# Sessions:    any name of letters, digits, dash and underscore (e.g., dev, dev-work, myproject)
 # User config: $XDG_CONFIG_HOME/ds (absolute XDG root; ~/.config fallback)
-# Profiles:    profile-<name>.sh   (define _profile_<name>)
 # Connections: connect-<method>.sh (define _connect_<method>)
 # Share:       share-<backend>.sh   (define _share_start, _share_stop, etc.)
 # Hosts:       connect*.conf        (hostname → connect method)
@@ -85,7 +84,6 @@ if ! CONF_DIR="$(_xdg_dir "${XDG_CONFIG_HOME:-}" .config ds XDG_CONFIG_HOME)"; t
 fi
 ACTION="session"
 AGENT_LINK_ARGS=()
-PROFILE=""
 SESSION=""
 MUX=""
 # 1 when _resolve_mux chose Herdr from the DOTFILES_MUX preference for a
@@ -113,8 +111,6 @@ FORWARDS=()
 R_FORWARDS=()
 
 _DS_CONNECT_CONFIG_GLOB='connect*.conf'
-_DS_PROFILE_CONFIG_GLOB='profile*.conf'
-_DS_PROFILE_SCRIPT_GLOB='profile-*.sh'
 _DS_SHARE_BACKEND_GLOB='share-*.sh'
 _DS_BARE_SESSION_RE='^[A-Za-z0-9_-]+$'
 _DS_ADDRESS_HOST_RE='^([A-Za-z0-9_.%+-]+@)?[A-Za-z0-9_.%][A-Za-z0-9_.%-]*$'
@@ -155,9 +151,7 @@ _usage() {
   echo "  --target NAME         attach to or kill an existing session by literal name (optional HOST)"
   echo "  --no-attach            prepare session without attaching"
   echo ""
-  echo "Sessions can be a profile name (dev), profile-instance (dev-work),"
-  echo "or any arbitrary name (myproject). Arbitrary names use the default"
-  echo "ds profile (plain tmux). Default session is 'ds'."
+  echo "The default session is 'ds'. Any other name opens a session of that name."
   echo "Session names in addresses use letters, digits, dash and underscore, and cannot start with a dash."
   echo "For IPv6, quote the address and put the host in brackets, e.g. 'user@[2001:db8::1]:dev'."
   echo "With Herdr, -l lists running names and -k stops one server without deleting its layout."
@@ -165,13 +159,11 @@ _usage() {
   echo "Set DOTFILES_MUX=herdr for local Herdr sessions and remote attaches."
   echo "Remote management uses tmux unless you explicitly select --mux herdr."
   echo "Use -c herdr-remote to run the Herdr client locally for a remote attach."
-  echo "Bulk kill, sharing, profiles, and resurrect are tmux-only."
+  echo "Bulk kill, sharing, and resurrect are tmux-only."
   echo ""
   echo "Examples:"
   echo "  ds                     start or attach to default 'ds' session"
-  echo "  ds :dev                start or attach to local 'dev' profile session"
-  echo "  ds :dev-work           second 'dev' instance named 'dev-work'"
-  echo "  ds :myproject          plain tmux session named 'myproject'"
+  echo "  ds :dev                start or attach to local session 'dev'"
   echo "  ds nas                 default session on remote host 'nas'"
   echo "  ds nas:dev             'dev' session on remote host"
   echo "  ds nas:dev -c et       remote session via Eternal Terminal"
@@ -311,14 +303,6 @@ _connect_config_files() {
   fi
 }
 
-_profile_config_files() {
-  _glob_plugins "$_DS_PROFILE_CONFIG_GLOB"
-}
-
-_profile_script_files() {
-  _glob_plugins "$_DS_PROFILE_SCRIPT_GLOB"
-}
-
 _share_backend_files() {
   _glob_plugins "$_DS_SHARE_BACKEND_GLOB"
 }
@@ -400,8 +384,6 @@ _emit_completion_file_contract() {
   # Emitting literals keeps Bash and Zsh from reimplementing XDG precedence.
   printf '%slocal conf_dir=%s\n' "$indent" "$(_shell_literal "$CONF_DIR")"
   printf '%slocal connect_config_glob=%s\n' "$indent" "$(_shell_literal "$_DS_CONNECT_CONFIG_GLOB")"
-  printf '%slocal profile_config_glob=%s\n' "$indent" "$(_shell_literal "$_DS_PROFILE_CONFIG_GLOB")"
-  printf '%slocal profile_script_glob=%s\n' "$indent" "$(_shell_literal "$_DS_PROFILE_SCRIPT_GLOB")"
 }
 
 _emit_handoff_file_contract() {
@@ -1244,60 +1226,6 @@ _do_agent_link() {
   esac
 }
 
-# --- Profile layouts ---
-
-_profile_ds() {
-  : # default tmux window is already what we want
-}
-
-# Run a trivial single-command profile: rename window 1 and send one command.
-# Data profiles (profile*.conf rows) are realized as _profile_<name> wrappers
-# around this, so they flow through the normal profile pipeline unchanged.
-_profile_run_command() {
-  local session="${DS_PROFILE_TARGET:-$1}" window="$2" command="$3"
-  [[ -n "$window" ]] && _tmux_edit rename-window -t "$session:1" "$window"
-  [[ -n "$command" ]] && _tmux_edit send-keys -t "$session:1" "$command" C-m
-  # Never propagate the falsy result of an empty-command guard: a profile that
-  # only renames the window must still report success to set -e callers.
-  return 0
-}
-
-# Synthesize _profile_<name> wrappers from profile*.conf rows so trivial
-# single-command profiles can be declared as data instead of one near-identical
-# profile-<name>.sh per profile. Each row is "name window command...", where
-# command is the rest of the line (may contain spaces). Runs before the .sh
-# source loop below, so a custom .sh layout of the same name overrides a data
-# row. eval is required to define a dynamically-named function; the name is
-# validated as an identifier and the row's values are %q-quoted, so row content
-# cannot inject code.
-_load_data_profiles() {
-  local file name window command
-  while IFS= read -r file; do
-    [[ -n "$file" ]] || continue
-    while read -r name window command || [[ -n "$name" ]]; do
-      [[ -z "$name" || "$name" == \#* ]] && continue
-      if [[ ! "$name" =~ ^[A-Za-z0-9_]+$ ]]; then
-        printf 'ds: ignoring invalid profile name %q in %s\n' "$name" "$file" >&2
-        continue
-      fi
-      eval "_profile_${name}() { _profile_run_command \"\$1\" $(printf %q "$window") $(printf %q "$command"); }"
-    done <"$file"
-  done < <(_profile_config_files)
-}
-_load_data_profiles
-
-while IFS= read -r _profile_file; do
-  [[ -n "$_profile_file" ]] || continue
-  # shellcheck source=/dev/null
-  . "$_profile_file"
-done < <(_profile_script_files)
-unset _profile_file
-
-# List valid profile names (derived from discovered _profile_* functions).
-_profiles() {
-  declare -F | sed -n 's/.*_profile_//p' | sort
-}
-
 # --- Host config ---
 
 # Look up a hostname in all connect*.conf files (user config + bundled, additive).
@@ -1457,7 +1385,7 @@ _tmux_on_session() {
   _tmux_guard "$identity" "$verb" -t "$id"
 }
 
-# Quote a tmux command as argv, so a profile command or user status format
+# Quote a tmux command as argv, so a login command or user status format
 # stays one argument when the server parses the guarded command string.
 _tmux_guard() {
   local identity="$1" format="$_DS_TMUX_GENERATION_FORMAT" command="" sep="" arg
@@ -1875,8 +1803,8 @@ _resolve_session_target() {
   SESSION=$(_current_session) || exit 1
 }
 
-# Keep the bare/profile grammar stable across tmux releases. Literal targets
-# bypass it because they must already exist and never run a profile.
+# Keep the bare-name grammar stable across tmux releases. Literal targets
+# bypass it because they must already exist.
 _validate_session_name() {
   [[ "$1" != -* && "$1" =~ $_DS_BARE_SESSION_RE ]]
 }
@@ -2165,30 +2093,6 @@ _do_herdr() {
   esac
 }
 
-# Resolve PROFILE from SESSION for session creation.
-# SESSION is a profile name (dev), a profile-instance (dev-work), or empty
-# (defaults to the "ds" session with ds profile).
-_resolve_profile() {
-  if [[ -z "$SESSION" ]]; then
-    SESSION="ds"
-    PROFILE="ds"
-    return
-  fi
-  # Check if SESSION itself is a profile name
-  if declare -f "_profile_$SESSION" &>/dev/null; then
-    PROFILE="$SESSION"
-    return
-  fi
-  # Split on first dash — left side may be a profile
-  local prefix="${SESSION%%-*}"
-  if [[ "$prefix" != "$SESSION" ]] && declare -f "_profile_$prefix" &>/dev/null; then
-    PROFILE="$prefix"
-    return
-  fi
-  # Arbitrary name — use default "ds" profile
-  PROFILE="ds"
-}
-
 # --- Actions ---
 
 _do_list() {
@@ -2316,7 +2220,7 @@ _do_session_prepare() {
   local shell_name shell_cmd
   shell_name="$(_shell_name)"
   # One parent-shell lookup per process: every later _shell_name on this path
-  # (login-command builders, profiles) runs in a subshell with the same $PPID,
+  # (the login-command builders) runs in a subshell with the same $PPID,
   # where shell-variable memos cannot propagate back, so publish the answer
   # process-wide instead of re-running `ps` (2-5x per unwrapped create).
   DS_SHELL_NAME="$shell_name"
@@ -2359,8 +2263,6 @@ _do_session_prepare() {
 
   _reconcile_ds_session "$session_id" "$session_id" "$shell_name" "$target_identity" || true
   [[ "$(_tmux_session_identity "$session_id")" == "$target_identity" ]] || return 1
-  local DS_PROFILE_TARGET="$session_id" _ds_edit_identity="$target_identity"
-  "_profile_$PROFILE" "$SESSION"
   if [[ -n "${DS_SHARE_VIA:-}" ]]; then
     _share_start "$SESSION" "$target_identity"
   fi
@@ -2568,20 +2470,6 @@ _ds_completion_hosts() {
     done < <(_ds_completion_config_files "$connect_config_glob")
 }
 
-_ds_completion_profiles() {
-    local f name rest
-    while IFS= read -r f; do
-        name="${f##*/profile-}"
-        name="${name%.sh}"
-        [[ "$name" =~ $_ds_bare_session_re && "$name" != -* ]] && printf '%s\n' "$name"
-    done < <(_ds_completion_config_files "$profile_script_glob")
-    while IFS= read -r f; do
-        while read -r name rest || [[ -n "$name" ]]; do
-            [[ "$name" =~ $_ds_bare_session_re && "$name" != -* ]] && printf '%s\n' "$name"
-        done <"$f"
-    done < <(_ds_completion_config_files "$profile_config_glob")
-}
-
 # Set the caller's completion context from the complete words before the
 # cursor. Consumed option values are inert even when they look like targets.
 _ds_completion_target_mode() {
@@ -2660,10 +2548,7 @@ _ds_completion_options() {
 
 _ds_completion_locals() {
     case "$action" in
-        session)
-            [[ "$mux" == herdr ]] || _ds_completion_profiles
-            _ds_completion_sessions bare "$mux" ;;
-        kill) _ds_completion_sessions bare "$mux" ;;
+        session|kill) _ds_completion_sessions bare "$mux" ;;
         share) [[ "$mux" == herdr ]] || _ds_completion_sessions managed ;;
     esac
 }
@@ -3671,16 +3556,12 @@ if [[ "$MUX" == herdr ]]; then
   exit $?
 fi
 
-# Resolve session/profile depending on the action
+# Resolve the session name depending on the action
 case "$ACTION" in
   session)
-    if [[ -n "$HOST" || "$TARGET_LITERAL" == 1 ]]; then
-      # Remote: skip local profile resolution — the remote ds handles it
-      :
-    else
-      # Existing sessions ignore PROFILE in _do_session. Resolving here avoids a
-      # separate tmux preflight before its authoritative exact session query.
-      _resolve_profile
+    # A literal target may be an empty name. _remote names the default itself.
+    if [[ -z "$HOST" && "$TARGET_LITERAL" != 1 ]]; then
+      SESSION="${SESSION:-ds}"
     fi
     ;;
   kill)

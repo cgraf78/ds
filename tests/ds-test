@@ -16,7 +16,7 @@ _ds_test_dir="$SCRIPT_DIR/ds"
 # Keep one shell, assertion count and cleanup ledger. The robustness cases
 # reuse the transport mocks installed by cli-remote. Each source has its own
 # ShellCheck inventory entry so linting the runner need not reload them all.
-for suite in setup cleanup profiles share sessions cli-remote install-ci robustness; do
+for suite in setup cleanup config share sessions cli-remote install-ci robustness; do
   # shellcheck source=/dev/null
   . "$_ds_test_dir/$suite.sh"
 done

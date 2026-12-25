@@ -11,19 +11,7 @@ echo ""
 echo "=== CLI robustness ==="
 
 # A final config line without trailing newline must load, not silently drop.
-printf 'nlprof1 win1 echo one\nnlprof2 win2 echo two' >"$CONF_DIR/profile-nonl.conf"
 printf 'nlhost1 ssh\nnlhost2 autossh' >"$CONF_DIR/connect-nonl.conf"
-_load_data_profiles
-if declare -f _profile_nlprof2 >/dev/null 2>&1; then
-  _pass "nonl: data profile on unterminated last line loads"
-else
-  _fail "nonl: data profile on unterminated last line loads"
-fi
-if declare -f _profile_nlprof1 >/dev/null 2>&1; then
-  _pass "nonl: data profile on terminated line still loads"
-else
-  _fail "nonl: data profile on terminated line still loads"
-fi
 if lookup_host nlhost2; then
   _pass "nonl: lookup_host finds host on unterminated last line"
 else
@@ -35,17 +23,16 @@ if lookup_host nlhost1; then
 else
   _fail "nonl: lookup_host still finds host on terminated line"
 fi
-rm -f "$CONF_DIR/profile-nonl.conf" "$CONF_DIR/connect-nonl.conf"
-unset -f _profile_nlprof1 _profile_nlprof2 || true
+rm -f "$CONF_DIR/connect-nonl.conf"
 
-# The generated shell completions parse the same config files; both loops in
-# each snippet must carry the unterminated-line guard.
+# The generated shell completions parse the same config files, so their loop
+# must carry the unterminated-line guard.
 _nonl_bash_init=$(_do_init bash)
 _nonl_bash_guards=$(printf '%s\n' "$_nonl_bash_init" | grep -c -F '|| [[ -n ' || true)
-_assert_eq "nonl: bash completion guards both config loops" "2" "$_nonl_bash_guards"
+_assert_eq "nonl: bash completion guards its config loop" "1" "$_nonl_bash_guards"
 _nonl_zsh_init=$(_do_init zsh)
 _nonl_zsh_guards=$(printf '%s\n' "$_nonl_zsh_init" | grep -c -F '|| [[ -n ' || true)
-_assert_eq "nonl: zsh completion guards both config loops" "2" "$_nonl_zsh_guards"
+_assert_eq "nonl: zsh completion guards its config loop" "1" "$_nonl_zsh_guards"
 
 # Session names outside [A-Za-z0-9_-] are rejected at parse time: tmux would
 # rewrite them at creation, leaving a session ds can never re-find.
@@ -83,7 +70,7 @@ _assert_exit "create race: ds exits zero" 0 "$_robust_rc"
 _race_log=$(_tmux_log)
 _assert_contains "create race: creation was attempted" "new-session -d -s chat-racesesh" "$_race_log"
 _assert_contains "create race: ds attaches to winner's ID" "attach-session -t '\$1'" "$_race_log"
-_assert_eq "create race: winner is not profiled or marked managed" "" \
+_assert_eq "create race: winner is not set up or marked managed" "" \
   "$(grep -E '^tmux (new-window|set-|rename-|split-window|send-keys)' <<<"$_race_log" || true)"
 _assert_not_contains "create race: duplicate noise stays silent" "new-session failed" "$_robust_out"
 
@@ -358,7 +345,7 @@ export PATH="$_char_ps_bin:$PATH"
 (
   unset DS_SHELL_NAME _DS_SHELL_PARENT_PPID _DS_SHELL_PARENT_NAME
   # shellcheck disable=SC2034 # Consumed dynamically by _do_session_prepare.
-  SESSION="charnew" PROFILE="ds" DS_SHARE_VIA=""
+  SESSION="charnew" DS_SHARE_VIA=""
   _reset_tmux_log
   _do_session_prepare 0 ""
 )

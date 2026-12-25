@@ -17,8 +17,6 @@ _reset_tmux_log
 export MOCK_SESSIONS=""
 export MOCK_DS_MANAGED=""
 SESSION="ds"
-# shellcheck disable=SC2034 # Sourced ds functions read this global.
-PROFILE="ds"
 DS_SHARE_VIA=""
 DS_NO_ATTACH=1
 DS_SHARE_INFO_FILE="$(_default_share_info_file)"

@@ -64,14 +64,12 @@ for a named session on the local machine. Quote bracketed IPv6 addresses,
 for example
 .BR "ds 'user@[2001:db8::1]:dev'" .
 .PP
-In tmux, a session name selects a profile. A suffix after the first dash is treated as an instance tag
-when the prefix matches a known profile. Names in addresses may contain only
-letters, digits, dash and underscore and cannot start with a dash. Use
+Names in addresses may contain only letters, digits, dash and underscore and cannot start with a dash. Use
 .B --target
 to address an existing session by a literal name outside that grammar.
-Native sessions keep their own profile and status settings when attached.
+Native sessions keep their own status settings when attached.
 .PP
-Profiles, connection methods, and share backends are plugin-based. Bundled
+Connection methods and share backends are plugin-based. Bundled
 plugins live in the persistent checkout selected by the installed command
 symlink. User overrides live under
 .IR $XDG_CONFIG_HOME/ds
@@ -86,7 +84,7 @@ The configuration paths below are relative to that directory.
 .BI --mux " tmux|herdr"
 Select the multiplexer explicitly. With
 .BR herdr ,
-the name selects a native Herdr TUI session, without applying a tmux profile.
+the name selects a native Herdr TUI session.
 Without a session name, the session is named
 .BR ds .
 Install Herdr on the session host. Remote Herdr sessions support SSH, autossh, ET,
@@ -128,8 +126,8 @@ Attach to an existing session or, with
 .BR -k ,
 kill it. Interpret
 .I name
-literally, without creating a session, applying a profile, or interpreting it
-as a tmux target expression. A separate host can select a remote machine.
+literally, without creating a session or interpreting it as a tmux target
+expression. A separate host can select a remote machine.
 In Herdr the session must be running. Not a
 sharing option.
 .TP
@@ -179,16 +177,6 @@ existing-session check, not detached creation with this flag.
 .BR -h ", " --help
 Show usage.
 .SH CONFIGURATION
-.TP
-.I profile-<name>.sh
-User profile scripts. A profile script defines
-.BI _profile_ name ()
-and receives the session name. The
-.B DS_PROFILE_TARGET
-variable contains the tmux session ID during setup.
-.TP
-.I profile*.conf
-Data-only profile rows for single-command profiles.
 .TP
 .I connect*.conf
 Host-to-connection-method rules. Files are additive and read in order.

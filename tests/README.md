@@ -13,7 +13,7 @@ counts and cleanup traps stay together. Each file is linted separately.
 | File under `tests/ds/` | Coverage |
 | --- | --- |
 | `cleanup.sh` | Test harness cleanup, process identity and temporary files |
-| `profiles.sh` | Discovery, host lookup, profiles, examples and target resolution |
+| `config.sh` | Discovery, host lookup, examples and target resolution |
 | `share.sh` | Upterm sharing, host keys, locks and expiry |
 | `snapshots.sh` | Trust snapshots and process lifecycle, sourced by `share.sh` with its OpenSSH fixture |
 | `sessions.sh` | Session creation, attachment, restore, list and kill |

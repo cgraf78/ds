@@ -8,15 +8,15 @@
 `ds` creates and attaches dev sessions, here or on another host, with one
 command (`ds :dev`, `ds myhost:dev`). tmux is the default. Herdr TUI is an
 opt-in alternative. Ordinary remote use needs `ds` installed on both ends.
-tmux profiles, connection methods, and share backends are all pluggable.
+Connection methods and share backends are pluggable.
 
-Unlike tmuxinator or tmuxp, `ds` needs no YAML file per project: a layout is a
-small shell function or a one-line data row. Unlike sesh or tmux-sessionizer,
-which pick among local sessions and directories, it reaches remote hosts over
-SSH, autossh, or Eternal Terminal. It can also auto-attach on SSH login, and can
-use Upterm to give a collaborator a login shell on the host, restricted to one
-GitHub user or an `authorized_keys` file. With neither restriction set, `ds`
-asks before sharing and aborts unless you confirm.
+Unlike tmuxinator or tmuxp, `ds` manages sessions, not layouts, and needs no
+file per project. Unlike sesh or tmux-sessionizer, which pick among local
+sessions and directories, it reaches remote hosts over SSH, autossh, or Eternal
+Terminal. It can also auto-attach on SSH login, and can use Upterm to give a
+collaborator a login shell on the host, restricted to one GitHub user or an
+`authorized_keys` file. With neither restriction set, `ds` asks before sharing
+and aborts unless you confirm.
 
 ## Install
 
@@ -53,10 +53,9 @@ directories.
 ## Usage
 
 ```bash
-ds                              # default session "ds" (plain tmux)
-ds :dev                         # session "dev" with dev profile
-ds :dev-work                    # session "dev-work" with dev profile
-ds :chat                        # session "chat" with chat profile
+ds                              # default session "ds"
+ds :dev                         # session "dev"
+ds :dev-work                    # session "dev-work"
 
 ds myhost:dev                   # dev session on remote host
 ds myhost                       # default session on remote host
@@ -112,7 +111,7 @@ tmux as well as sessions created by `ds`. Addresses like `:dev` and
 existing-only attach or kill, including names with spaces or names that look
 like options, hosts, or tmux IDs. Quote the operand as needed. If a session
 has an empty name, type `--target ''`. Attaching to a native session does not
-add a `ds` profile or status settings.
+add `ds` status settings.
 
 `--killall` only kills sessions with a session-local `ds` ownership marker
 (including restored or legacy managed sessions). Listing and targeting use
@@ -135,7 +134,7 @@ Install the standalone `herdr` TUI on the host that will run the session.
 With ordinary SSH, autossh, or ET, both machines need a `ds` version that
 supports `--mux`, but only the session host needs Herdr. `ds` delegates create-or-attach to
 Herdr itself, so reconnecting preserves the session's existing workspaces,
-tabs, and panes. No tmux profile is applied, even if the name matches one.
+tabs, and panes.
 Bare `ds` with Herdr selected names the session `ds`, not Herdr's `default`.
 On first launch from your home directory, `ds` also labels Herdr's initial
 workspace `ds` instead of `~` when Python 3 is available. Existing workspaces
@@ -168,7 +167,7 @@ Stock Herdr cannot move an attached client between named sessions from a
 pane. Detach, then run `ds :NAME` from the outer shell. For an SSH or ET
 connection that exits on detach, reconnect with `ds --mux herdr HOST:NAME`.
 
-`--killall`, sharing, tmux profiles, and creating a detached server using bare
+`--killall`, sharing, and creating a detached server using bare
 `--no-attach` remain tmux-only. Herdr session commands do not silently fall
 back to tmux. `ds init` is shared, and `ds resurrect` stays a tmux hook.
 
@@ -419,9 +418,8 @@ path supplied by the plugin and restricts that file to mode `0600`. The restore
 hook ignores unknown versions and sessions that were not restored. The begin
 hook distinguishes a restore that is rebuilding a large environment from one
 that continuum suppressed. When tmux-continuum starts a new server, `ds` waits
-for these hooks before creating another session or applying a new profile,
-preventing the delayed restore from merging with freshly built multi-pane
-layouts. Warm attaches retain the normal single-query path.
+for these hooks before creating another session, preventing the delayed
+restore from merging with it. Warm attaches retain the normal single-query path.
 
 These hooks do not change tmux-resurrect's process policy. Choose any process
 allowlist separately in tmux configuration.
@@ -438,84 +436,18 @@ dependency from DS back to the coordinator.
 
 ## Session Naming
 
-Sessions are named after their profile, with an optional dash-separated instance tag:
+The name in an address is only a name: `ds` alone means `ds`, and `ds :dev-work`
+creates or attaches to `dev-work`. Names in addresses may contain letters,
+digits, dashes and underscores, and cannot start with a dash.
 
-| Command | Session | Profile |
-|---------|---------|---------|
-| `ds` | `ds` | ds (default) |
-| `ds :ds` | `ds` | ds (default) |
-| `ds :dev` | `dev` | dev |
-| `ds :dev-work` | `dev-work` | dev |
-| `ds :chat` | `chat` | chat |
-
-The profile is resolved from the session name: split on the first `-`, and if the left side matches a known profile, that profile is used. Profile names must not contain dashes.
-
-## Profiles
-
-User configuration lives in `$XDG_CONFIG_HOME/ds` when `XDG_CONFIG_HOME` is an
-absolute path, falling back to `~/.config/ds` otherwise. Profiles define the
-tmux window/pane layout. Bundled profiles live in `lib/plugins/`. User profiles
-go in the configuration directory as `profile-<name>.sh` and take priority.
-
-Each profile defines a `_profile_<name>()` function:
-
-```bash
-# ${XDG_CONFIG_HOME:-$HOME/.config}/ds/profile-myprofile.sh
-_profile_myprofile() {
-    local session="$1"
-    local target="${DS_PROFILE_TARGET:-$session}"
-    # set up tmux windows/panes here
-}
-```
-
-`DS_PROFILE_TARGET` contains the tmux session ID during profile setup. Use it as
-the target instead of the name so a rename or same-name replacement cannot
-redirect commands to a different session on the same server.
-
-### Single-command profiles (data)
-
-A profile that only renames window 1 and runs one command does not need its own
-`.sh` file. Declare such profiles as `profile*.conf` files in the configuration
-directory instead:
-
-```text
-# name     window   command
-argus      argus    argus
-claude     claude   claude
-notes      notes    nvim ~/notes
-```
-
-Each row is `<name> <window> <command...>`; the command is the rest of the line
-and may contain spaces (omit it for a rename-only profile). Rows become regular
-profiles, so they resolve, list, and accept instances (`argus-foo`) like any
-other. A `profile-<name>.sh` of the same name always overrides a row, so use a
-`.sh` file when a profile needs a real multi-window/pane layout. See
-[`examples/profile.conf`](examples/profile.conf). A complete function-based
-layout is available as
-[`examples/profile-workspace.sh`](examples/profile-workspace.sh); copy it to
-the configuration directory and run
-`DS_WORKSPACE_DIR=/path/to/project ds :workspace`.
-
-### Bundled profiles
-
-**dev** — chatbot pane (top) + login shell (bottom) + separate login shell
-window.
-
-| Variable | Default | Description |
-|---|---|---|
-| `DS_DEV_CHATBOT` | *(empty)* | Command for the top pane (e.g., `claude`) |
-| `DS_DEV_DIR` | `~` | Working directory for all panes |
-
-**chat** — single window running a chatbot.
-
-| Variable | Default | Description |
-|---|---|---|
-| `DS_CHAT_CHATBOT` | *(empty)* | Command for the window |
-| `DS_CHAT_DIR` | `~` | Working directory |
+Earlier versions built a window layout (a profile) for some names. That is
+gone: `profile-*.sh` and `profile*.conf` files are ignored and can be deleted.
 
 ## Host Resolution
 
-All `connect*.conf` files in the configuration directory are read (additive).
+User configuration lives in `$XDG_CONFIG_HOME/ds` when `XDG_CONFIG_HOME` is an
+absolute path, falling back to `~/.config/ds` otherwise. All `connect*.conf`
+files in that directory are read (additive).
 Format: two columns — hostname (glob patterns supported) and connect method.
 First match wins.
 

@@ -29,21 +29,6 @@ export DS_AGENT_LINK=off
 export CONF_DIR="$TEST_HOME/.config/ds"
 mkdir -p "$CONF_DIR"
 
-# Create a minimal profile for testing
-cat >"$CONF_DIR/profile-dev.sh" <<'PROFILE'
-_profile_dev() {
-    local session="$1"
-    : # no-op for testing
-}
-PROFILE
-
-cat >"$CONF_DIR/profile-web.sh" <<'PROFILE'
-_profile_web() {
-    local session="$1"
-    : # no-op for testing
-}
-PROFILE
-
 export DS_SOURCED=1
 export DS_UPTERM_PRIVATE_KEY="$TEST_HOME/.ssh/test_upterm_key"
 mkdir -p "$TEST_HOME/.ssh"

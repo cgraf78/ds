@@ -1,7 +1,7 @@
 # Plugins
 
-Plugins add optional session behaviors such as remote connection helpers,
-sharing, or profile-specific setup.
+Plugins add optional session behaviors such as remote connection helpers
+or sharing.
 
 ## Conventions
 

@@ -13,10 +13,6 @@ Single-file CLI (`bin/ds`) plus plugins. Plugin discovery
 (absolute `XDG_CONFIG_HOME` or `$HOME/.config`, then `ds/`) before
 `lib/plugins/`.
 
-- **Profiles** (`profile-<name>.sh`): `_profile_<name>()` sets tmux
-  layouts. Bundled: `dev`, `chat`. Built-in: `ds` (plain tmux, default).
-  Rows in `profile*.conf` (`<name> <window> <command...>`) become
-  profiles; a same-name `.sh` wins.
 - **Connect methods** (`connect-<method>.sh`): `_connect_<method>()`.
   Built-in: `ssh`, `herdr-remote`. Bundled: `autossh`, `et`. Other
   plugins carry remote Herdr only if `_connect_<method>_supports herdr`
@@ -27,17 +23,16 @@ Single-file CLI (`bin/ds`) plus plugins. Plugin discovery
   `_share_stop`, `_share_info`, `_share_running`,
   `_share_current_session`, `_share_load_config`. Bundled: `upterm`.
 
-Session name is the profile, `profile-instance` (split on the first
-`-`), or any other name (`ds` profile); profile names have no dashes.
-The default session is `ds` with the `ds` profile. A positional address
-is a host (`HOST` or `HOST:SESSION`) or an explicitly local name
-(`:SESSION`). The peer receives local addresses, not the caller's remote
-address. `connect*.conf` maps
-host globs to methods (first match wins; default `ssh`). For `ssh` and
-`autossh`, `_remote` runs the remote `ds` via a login shell
-(`_remote_ds_command`); `et` seeds an `attach-next` file over ssh that
-the remote `ds init` snippet consumes. The opt-in `herdr-remote` method
-runs `herdr --remote` on the caller and leaves transport policy to OpenSSH.
+A session name has no further meaning; the default is `ds`. `ds` builds
+no layouts, and ignores leftover `profile*` files of earlier versions. A
+positional address is a host (`HOST` or `HOST:SESSION`) or an explicitly
+local name (`:SESSION`). The peer receives local addresses, not the
+caller's remote address. `connect*.conf` maps host globs to methods
+(first match wins; default `ssh`). For `ssh` and `autossh`, `_remote`
+runs the remote `ds` via a login shell (`_remote_ds_command`); `et`
+seeds an `attach-next` file over ssh that the remote `ds init` snippet
+consumes. The opt-in `herdr-remote` method runs `herdr --remote` on the
+caller and leaves transport policy to OpenSSH.
 
 State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
 `0700`); `DS_STATE_DIR` overrides it.
@@ -90,7 +85,7 @@ Hook and background modes stay silent and exit 0.
   E2E uses Xvfb, a real clipboard and WezTerm, the Termnav paste action,
   and the managed Herdr build over private OpenSSH and ET processes. It
   covers both ET stdio and loopback forwarding after a forced disconnect.
-- `tests/ds/profiles.sh` sources the checked-in `examples/`, so keep them valid.
+- `tests/ds/config.sh` sources the checked-in `examples/`, so keep them valid.
 
 ## Test isolation
 
