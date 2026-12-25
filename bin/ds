@@ -416,6 +416,14 @@ _init_opt_out_test() {
   printf '%s' '-z "${NO_MUX:-}" && -z "${NO_TMUX:-}"'
 }
 
+# Print the `ds init` test that a login may open a session: it has not opted
+# out, and no session of this login has failed yet (see _emit_init_login).
+_init_login_test() {
+  _init_opt_out_test
+  # shellcheck disable=SC2016 # Emitted shell code expands at login.
+  printf '%s' ' && -z "${_DS_LOGIN_FAILED:-}"'
+}
+
 # Print the `ds init` probe for shell $1 that succeeds when a complete input
 # line is already queued on stdin. Both forms are builtins that consume
 # nothing; the zsh one keeps zselect's result out of `reply`.
@@ -433,7 +441,7 @@ _emit_init_opt_out_comment() {
 # Logins that must not enter a multiplexer: NO_MUX=1 (or the older name
 # NO_TMUX=1) in the environment, or a complete input line already queued on
 # the terminal. ET --command types its command into the pty (and recent ET
-# sets SSH_TTY), so exec'ing ds would feed that line to tmux as keystrokes.
+# sets SSH_TTY), so opening ds would feed that line to tmux as keystrokes.
 # The builtin probe consumes nothing and, in canonical mode, ignores a
 # partial line; Enter, Ctrl-D, or a pasted line
 # during a slow login also counts, as does stdin at EOF (not a terminal).
@@ -448,6 +456,65 @@ INIT_EOF
     bash) echo "# bash 3.2's read -t 0 always fails without reading, so it never skips." ;;
     zsh) echo "# Without the zsh/zselect module the probe never skips; it stays loaded." ;;
   esac
+}
+
+# Print the `ds init` function, for shell $1, that opens a login's session.
+#
+# The login shell waits for ds instead of being replaced by it. With `exec`, a
+# multiplexer that is missing or cannot start ends the login, and a machine
+# reached only over SSH is then out of reach. Status 0 (a detach, or a session
+# that ended) still closes the connection. It ends the shell with another
+# `exec`, because `exit` would run logout files: `exec ds` never ran those, and
+# some clear the caller's screen.
+#
+# Status 129 closes it too: that is a hang-up, which `detach-client -P` in tmux
+# asks for.
+#
+# Any other status leaves the login in its normal shell. A client that was
+# killed, or lost its server, leaves its terminal modes behind, so undo what
+# tmux and Herdr set: 1047 leaves the alternate screen without moving the
+# cursor over ds's own error, and the extended keys (`>4m`, `=0u`) would make
+# Ctrl-C plain text. Ctrl-C while ds starts must end ds alone. Without the
+# trap, the shell also drops the rest of its startup files. The
+# exported marker makes this one attempt per login: no auto-attach after a
+# failed handoff, which would open a different session, and none in shells
+# started from this one. ds clears it, so no server hands it to its panes.
+# shellcheck disable=SC2016 # Emitted shell code expands at login.
+_emit_init_login() {
+  local close
+  # Neither may depend on PATH alone. An interactive shell survives a failed
+  # `exec`; zsh then exits with its remaining startup and logout files off.
+  case "$1" in
+    bash) close='BASH_ENV= exec "$BASH" -c :' ;;
+    zsh) close='exec true 2>/dev/null; unsetopt rcs; exit 0' ;;
+  esac
+  cat <<'INIT_EOF'
+
+# Open this login's session. A session that cannot open or ends with an error
+# leaves a normal shell; otherwise the login ends with the session.
+_ds_login() {
+    local _ds_modes _ds_status=0 _ds_traps
+    _ds_modes=$(command stty -g 2>/dev/null) || _ds_modes=
+INIT_EOF
+  # Children get the default action back for a trapped signal, unlike for an
+  # ignored one. zsh restores the user's own traps when the function returns.
+  case "$1" in
+    bash) printf '    _ds_traps=$(trap -p INT QUIT)\n' ;;
+    zsh) printf '    setopt localoptions localtraps\n' ;;
+  esac
+  printf '    trap : INT QUIT\n    DS_SHELL_NAME=%s command ds --mux tmux "$@" || _ds_status=$?\n' "$1"
+  [[ "$1" != bash ]] || printf '    trap - INT QUIT\n    eval "$_ds_traps"\n'
+  printf '    if [[ "$_ds_status" == 0 || "$_ds_status" == 129 ]]; then\n        %s\n    fi\n' "$close"
+  cat <<'INIT_EOF'
+    export _DS_LOGIN_FAILED=1
+    if [[ -t 1 ]]; then
+        [[ -z "$_ds_modes" ]] || command stty "$_ds_modes" 2>/dev/null || :
+        printf '\033[?%s' 1047l 1000l 1002l 1003l 1004l 1006l 1015l 1l 2004l 2026l 2031l 7h 25h
+        printf '\033[>4m\033[=0u\033>\033[0m\r'
+    fi
+    printf 'ds: the login session ended with status %s; this is a plain shell\n' "$_ds_status" >&2
+}
+INIT_EOF
 }
 
 # --- Agent link ---
@@ -2728,6 +2795,7 @@ ds() {
 
 INIT_EOF
       _emit_init_opt_out_comment "$shell"
+      _emit_init_login "$shell"
       cat <<'INIT_EOF'
 
 # Connect handoff: attach-next lets connect plugins request a session. A shell
@@ -2748,7 +2816,7 @@ fi
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
       printf 'if [[ $- == *i* && -z "${TMUX:-}" && "${HERDR_ENV:-}" != 1 && %s && -f "$_ds_f" ]] && ! %s; then\n' \
-        "$(_init_opt_out_test)" "$(_init_queued_probe "$shell")"
+        "$(_init_login_test)" "$(_init_queued_probe "$shell")"
       cat <<'INIT_EOF'
     _ds_args=()
     while IFS= read -r _ds_arg; do
@@ -2756,7 +2824,8 @@ INIT_EOF
     done < "$_ds_f"
     command rm -f "$_ds_f"
 INIT_EOF
-      echo "    ((\${#_ds_args[@]} == 0)) || DS_SHELL_NAME=$shell exec ds --mux tmux \"\${_ds_args[@]}\""
+      # shellcheck disable=SC2016 # Emitted shell code expands at login.
+      echo '    ((${#_ds_args[@]} == 0)) || _ds_login "${_ds_args[@]}"'
       cat <<'INIT_EOF'
 fi
 unset _ds_f _ds_arg _ds_args
@@ -2769,12 +2838,14 @@ unset _ds_f _ds_arg _ds_args
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
       printf 'if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && $- == *i* && -n "$SSH_CONNECTION" && %s && -n "${SSH_TTY:-}" ]] && command -v tmux &>/dev/null; then\n' \
-        "$(_init_opt_out_test)"
+        "$(_init_login_test)"
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
-      echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \":\$DS_SSH_AUTO_ATTACH\""
+      # shellcheck disable=SC2016 # Emitted shell code expands at login.
+      echo '        _ds_login ":$DS_SSH_AUTO_ATTACH"'
       cat <<'INIT_EOF'
     fi
 fi
+unset -f _ds_login
 
 INIT_EOF
       _emit_init_agent_link "$shell"
@@ -2927,6 +2998,7 @@ ds() {
 
 INIT_EOF
       _emit_init_opt_out_comment "$shell"
+      _emit_init_login "$shell"
       cat <<'INIT_EOF'
 
 # Connect handoff: attach-next lets connect plugins request a session. A shell
@@ -2947,7 +3019,7 @@ fi
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
       printf 'if [[ -o interactive && -z "${TMUX:-}" && "${HERDR_ENV:-}" != 1 && %s && -f "$_ds_f" ]] && ! %s; then\n' \
-        "$(_init_opt_out_test)" "$(_init_queued_probe "$shell")"
+        "$(_init_login_test)" "$(_init_queued_probe "$shell")"
       cat <<'INIT_EOF'
     _ds_args=()
     while IFS= read -r _ds_arg; do
@@ -2955,7 +3027,8 @@ INIT_EOF
     done < "$_ds_f"
     command rm -f "$_ds_f"
 INIT_EOF
-      echo "    ((\${#_ds_args[@]} == 0)) || DS_SHELL_NAME=$shell exec ds --mux tmux \"\${_ds_args[@]}\""
+      # shellcheck disable=SC2016 # Emitted shell code expands at login.
+      echo '    ((${#_ds_args[@]} == 0)) || _ds_login "${_ds_args[@]}"'
       cat <<'INIT_EOF'
 fi
 unset _ds_f _ds_arg _ds_args _ds_ready
@@ -2968,13 +3041,15 @@ unset _ds_f _ds_arg _ds_args _ds_ready
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
       printf 'if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && -o interactive && -n "$SSH_CONNECTION" && %s && -n "${SSH_TTY:-}" ]] && command -v tmux >/dev/null 2>&1; then\n' \
-        "$(_init_opt_out_test)"
+        "$(_init_login_test)"
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
-      echo "        DS_SHELL_NAME=$shell exec ds --mux tmux \":\$DS_SSH_AUTO_ATTACH\""
+      # shellcheck disable=SC2016 # Emitted shell code expands at login.
+      echo '        _ds_login ":$DS_SSH_AUTO_ATTACH"'
       cat <<'INIT_EOF'
     fi
 fi
 unset _ds_ready
+unset -f _ds_login
 
 INIT_EOF
       _emit_init_agent_link "$shell"
@@ -3347,6 +3422,10 @@ if [[ -n "${DS_SOURCED:-}" ]]; then
   # shellcheck disable=SC2317
   return 0 2>/dev/null || exit 0
 fi
+
+# A login shell exports this after a failed session (see _emit_init_login). A
+# server started from here must not hand it to its panes.
+unset _DS_LOGIN_FAILED
 
 # An Upterm expiry watcher (including one already running at upgrade time)
 # sends an exact tmux session name, not a user-facing address. Route only its

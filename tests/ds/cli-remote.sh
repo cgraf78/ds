@@ -576,9 +576,112 @@ _assert_handoff_gate() {
   rm -f "$file"
 }
 
+# Check how a login of shell $1 (init file $2, path $3) ends after its session:
+# with the session on status 0, in a usable shell on any other. $3 starts with
+# the init file as its startup file, so a login that stays reads queued input
+# only after the snippet ran; the stub ds queues nothing itself.
+_assert_login_end() {
+  local label="$1" init_file="$2" shell_path="$3" file="$handoff_state/attach-next" out status
+  local -a interactive login_env
+  case "$label" in
+    bash) interactive=("$shell_path" --noprofile --norc -i -c) ;;
+    zsh) interactive=("$shell_path" -f -i -c) ;;
+  esac
+  login_env=(/usr/bin/env -u NO_MUX -u NO_TMUX -u _DS_LOGIN_FAILED HOME="$handoff_home"
+    DS_HANDOFF_LOG="$handoff_log" PATH="$login_end_bin:/usr/bin:/bin")
+  # shellcheck disable=SC2016 # $1 expands inside the test shell program.
+  local program='source "$1"; printf "SHELL-LIVES marker=%s left=%s\n" "${_DS_LOGIN_FAILED:-}" "$(typeset -f _ds_login)"'
+
+  rm -f "$file"
+  : >"$handoff_log"
+  _attach_probe_run "" "${login_env[@]}" DS_STUB_STATUS=0 "${interactive[@]}" "$program" "$label" "$init_file"
+  _assert_eq "ds init $label: a session that ends normally ends the login" "ds --mux tmux :ds|" \
+    "$(cat "$handoff_log")|$(cat "$attach_probe_out")"
+  _assert_attach_probe_quiet "ds init $label: a session that ends normally prints nothing"
+
+  # 1: a failed start or a stopped server; 127: no ds or multiplexer; 137: killed.
+  for status in 1 127 137; do
+    : >"$handoff_log"
+    _attach_probe_run "" "${login_env[@]}" DS_STUB_STATUS="$status" "${interactive[@]}" "$program" "$label" "$init_file"
+    _assert_eq "ds init $label: status $status leaves a usable shell" "SHELL-LIVES marker=1 left=" "$(cat "$attach_probe_out")"
+    _assert_contains "ds init $label: status $status says why" \
+      "ds: the login session ended with status $status; this is a plain shell" "$(cat "$attach_probe_err")"
+  done
+
+  # A hang-up, for example tmux's `detach-client -P`, still closes the login.
+  _attach_probe_run "" "${login_env[@]}" DS_STUB_STATUS=129 "${interactive[@]}" "$program" "$label" "$init_file"
+  _assert_eq "ds init $label: a hang-up ends the login" "" "$(cat "$attach_probe_out")"
+
+  # A failed handoff must not continue into the auto-attach of another session.
+  : >"$handoff_log"
+  printf '%s\n' :work >"$file"
+  _attach_probe_run "" "${login_env[@]}" DS_STUB_STATUS=1 "${interactive[@]}" "$program" "$label" "$init_file"
+  _assert_eq "ds init $label: a failed handoff does not auto-attach" "ds --mux tmux :work" "$(cat "$handoff_log")"
+  _assert_eq "ds init $label: a failed handoff leaves a usable shell" "SHELL-LIVES marker=1 left=" "$(cat "$attach_probe_out")"
+
+  # Shells started from that shell do not try again.
+  : >"$handoff_log"
+  _attach_probe_run "" "${login_env[@]}" _DS_LOGIN_FAILED=1 "${interactive[@]}" "$program" "$label" "$init_file"
+  _assert_eq "ds init $label: one failed session per login" "" "$(cat "$handoff_log")"
+
+  # Ending the login must not need other programs on PATH, or run logout files.
+  : >"$handoff_log"
+  _attach_probe_run "" "${login_env[@]}" PATH="$login_end_bin" DS_STUB_STATUS=0 "${interactive[@]}" "$program" "$label" "$init_file"
+  _assert_eq "ds init $label: a login ends without other programs on PATH" "ds --mux tmux :ds|" \
+    "$(cat "$handoff_log")|$(cat "$attach_probe_out")"
+  if [[ -n "$REAL_PYTHON3" ]]; then
+    # A real login shell. The system profile may reset PATH, so the startup
+    # file sets it. A login that stays then exits with 7, which does run the
+    # logout files, so their silence after a normal end means something.
+    local home rc
+    home=$(_tmpdir)
+    {
+      printf 'PATH=%q:/usr/bin:/bin\n' "$login_end_bin"
+      cat "$init_file"
+      printf 'exit 7\n'
+    } | tee "$home/.zshrc" >"$home/.bash_profile"
+    printf 'echo LOGOUT-FILE-RAN\n' | tee "$home/.zlogout" >"$home/.bash_logout"
+    # Ubuntu's system zshrc runs compinit, which asks about unsafe folders.
+    echo 'skip_global_compinit=1' >"$home/.zshenv"
+    for status in 0 1 INT; do
+      rc=0
+      : >"$handoff_log"
+      out=$(/usr/bin/env "${attach_probe_env[@]}" "${login_env[@]}" HOME="$home" ZDOTDIR="$home" DS_STUB_STATUS="$status" \
+        "$REAL_PYTHON3" -I "$SCRIPT_DIR/pty-login.py" --timeout 10 "" -- "$shell_path" -l 2>&1) || rc=$?
+      _assert_eq "ds init $label: a login shell opens its session (status $status)" "ds --mux tmux :ds" "$(cat "$handoff_log")"
+      if [[ "$status" == 0 ]]; then
+        _assert_eq "ds init $label: a normal end closes the login with status 0" 0 "$rc"
+        _assert_not_contains "ds init $label: a normal end runs no logout files" LOGOUT-FILE-RAN "$out"
+        _assert_not_contains "ds init $label: a normal end leaves the terminal alone" $'\e[?1047l' "$out"
+      else
+        # INT is Ctrl-C while ds still starts. The shell must go on with the
+        # rest of its startup file, which ends in `exit 7`.
+        _assert_eq "ds init $label: a failed session leaves the login running (status $status)" 7 "$rc"
+        _assert_contains "ds init $label: a login that stayed runs its logout files" LOGOUT-FILE-RAN "$out"
+        _assert_contains "ds init $label: a failed session resets the terminal (status $status)" \
+          $'\e[?1047l' "$out"
+        # With extended keys left on, Ctrl-C only types text into the shell.
+        _assert_contains "ds init $label: a failed session resets the keyboard (status $status)" \
+          $'\e[>4m\e[=0u\e>' "$out"
+      fi
+    done
+  fi
+}
+
+login_end_bin=$(_tmpdir)
+# shellcheck disable=SC2016 # Expands inside the stub.
+{
+  printf '#!%s\nprintf "ds %%s\\n" "$*" >>"$DS_HANDOFF_LOG"\n' "$BASH"
+  # A terminal sends Ctrl-C to the login shell and to ds alike.
+  printf '[[ "${DS_STUB_STATUS:-0}" != INT ]] || kill -INT "$PPID" "$$"\nexit "${DS_STUB_STATUS:-0}"\n'
+} >"$login_end_bin/ds"
+printf '#!%s\nexit 0\n' "$BASH" >"$login_end_bin/tmux"
+chmod +x "$login_end_bin/ds" "$login_end_bin/tmux"
+
 HOME="$handoff_home" DS_STATE_DIR="$handoff_state" "$SCRIPT_DIR/../bin/ds" init bash \
   >"$bash_init_file"
 _assert_handoff_gate bash "$bash_init_file" "$BASH"
+_assert_login_end bash "$bash_init_file" "$BASH"
 
 bash_completion_home=$(_tmpdir)
 bash_completion_xdg=$(_tmpdir)
@@ -683,6 +786,7 @@ if [[ -n "$REAL_ZSH" ]]; then
   HOME="$handoff_home" DS_STATE_DIR="$handoff_state" "$SCRIPT_DIR/../bin/ds" init zsh \
     >"$zsh_init_file"
   _assert_handoff_gate zsh "$zsh_init_file" "$REAL_ZSH"
+  _assert_login_end zsh "$zsh_init_file" "$REAL_ZSH"
 
   DS_STATE_DIR="$attach_probe_dir/gen" "$SCRIPT_DIR/../bin/ds" init zsh >"$zsh_init_file"
   # shellcheck disable=SC2016 # $1 and zsh parameters expand inside the zsh program.
