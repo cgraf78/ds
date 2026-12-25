@@ -49,6 +49,10 @@ DS_UPTERM_SHARE_TTL="${DS_UPTERM_SHARE_TTL:-}"
 
 # A detached expiry retries only transient operation-lock contention.
 _UPTERM_TTL_BUSY_EXIT=75
+# How long a stop or kill waits for other lifecycle operations. The deadline
+# starts with the first wait; see _upterm_acquire_stop_lock.
+_UPTERM_STOP_WAIT_SECONDS=5
+_UPTERM_STOP_DEADLINE=""
 
 # --- State file helpers ---
 
@@ -96,7 +100,13 @@ _upterm_operation_lock_dir() {
 
 _upterm_operation_lock_file() {
   local lock_dir="$1" target="$2" candidate owner_name found=""
-  [[ -d "$lock_dir" && ! -L "$lock_dir" ]] || return 1
+  if [[ ! -d "$lock_dir" || -L "$lock_dir" ]]; then
+    # A normal release can remove the directory after the caller saw it, and a
+    # successor can create it again before the next look. Only something else
+    # in its place is damage.
+    [[ ! -L "$lock_dir" && (! -e "$lock_dir" || -d "$lock_dir") ]] && return 2
+    return 1
+  fi
   for candidate in "$lock_dir/owner" "$lock_dir"/owner.*; do
     [[ -e "$candidate" || -L "$candidate" ]] || continue
     if [[ ! -f "$candidate" || -L "$candidate" ]]; then
@@ -176,7 +186,7 @@ _upterm_read_operation_lock() {
 # uninspectable ownership fails closed and remains for explicit recovery.
 _upterm_acquire_operation_lock() {
   local target="$1" lock_dir lock_file="" operation_pid="" operation_identity=""
-  local _upo_token attempt old_umask operation_file_status
+  local _upo_token attempt old_umask operation_file_status lock_temp
   _ensure_state_dir
   lock_dir=$(_upterm_operation_lock_dir)
   _upterm_current_pid operation_pid || return 1
@@ -186,11 +196,16 @@ _upterm_acquire_operation_lock() {
     old_umask=$(umask)
     umask 077
     if _mkdir_lock "$lock_dir" 2>/dev/null; then
+      # Publish the record complete: a contender that reads a half-written one
+      # would report a malformed lock. Publish it first, too: nobody can prove
+      # an owner dead, and recover its lock, before the record is there.
       lock_file="$lock_dir/owner.$_upo_token"
+      lock_temp="$lock_dir/.new.$_upo_token"
       if ! printf 'version=1\npid=%s\nidentity=%s\ntoken=%s\n' \
-        "$operation_pid" "$operation_identity" "$_upo_token" >"$lock_file" ||
+        "$operation_pid" "$operation_identity" "$_upo_token" >"$lock_temp" ||
+        ! mv -f "$lock_temp" "$lock_file" ||
         ! chmod 600 "$lock_file" || ! chmod 700 "$lock_dir"; then
-        rm -f "$lock_file"
+        rm -f "$lock_temp" "$lock_file"
         rmdir "$lock_dir" 2>/dev/null || true
         umask "$old_umask"
         echo "ds: failed to publish Upterm lifecycle operation ownership" >&2
@@ -3253,9 +3268,31 @@ _upterm_stop_target_locked() {
   [[ $# -eq 0 ]] || "$@"
 }
 
+# Every kill takes the operation lock, shared session or not, so kills that run
+# at the same time meet here. Another stop holds the lock for a moment only: wait
+# for it. A deadline that passed stays until the lock is free again, so stopping
+# many sessions behind one long start does not add up the waits. TTL expiry has
+# its own retry.
+_upterm_acquire_stop_lock() {
+  local acquire_status
+  while :; do
+    if _upterm_acquire_operation_lock "$1"; then
+      _UPTERM_STOP_DEADLINE=""
+      return 0
+    else
+      acquire_status=$?
+    fi
+    ((acquire_status == 2)) && [[ -z "${DS_UPTERM_TTL_EXPIRY_TOKEN:-}" ]] ||
+      return "$acquire_status"
+    : "${_UPTERM_STOP_DEADLINE:=$((SECONDS + _UPTERM_STOP_WAIT_SECONDS))}"
+    ((SECONDS < _UPTERM_STOP_DEADLINE)) || return 2
+    sleep 0.1
+  done
+}
+
 _upterm_run_stop() {
   local operation_token="" stop_status acquire_status
-  if _upterm_acquire_operation_lock operation_token; then
+  if _upterm_acquire_stop_lock operation_token; then
     acquire_status=0
   else
     acquire_status=$?
@@ -3266,7 +3303,11 @@ _upterm_run_stop() {
         "$DS_UPTERM_TTL_EXPIRY_TOKEN" == "${DS_UPTERM_EXPECTED_TOKEN:-}" ]]; then
         return "$_UPTERM_TTL_BUSY_EXIT"
       fi
-      echo "ds: another Upterm start is still in progress; state retained" >&2
+      if [[ -e "$(_upterm_operation_lock_dir)" ]]; then
+        echo "ds: another Upterm start is still in progress; state retained" >&2
+      else
+        echo "ds: cannot take the Upterm lifecycle lock in $DS_STATE_DIR; state retained" >&2
+      fi
     fi
     return 1
   fi

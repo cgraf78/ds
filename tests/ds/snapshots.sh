@@ -1888,7 +1888,7 @@ _assert_exit "host key: a concurrent start cannot replace in-flight trust" \
 _assert_contains "host key: concurrent start rejection is actionable" \
   "another Upterm start is already in progress" "$concurrent_second_output"
 set +e
-concurrent_stop_output=$(_share_stop "concurrent-first" 2>&1)
+concurrent_stop_output=$(_UPTERM_STOP_WAIT_SECONDS=0 _share_stop "concurrent-first" 2>&1)
 concurrent_stop_rc=$?
 set -e
 _assert_exit "host key: stop cannot remove another process's prelaunch trust" \
