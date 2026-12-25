@@ -169,7 +169,11 @@ class Fixture:
         # -D keeps the server waitable and -N forbids a racing login from
         # starting a replacement once teardown begins.
         cmd = [self.real_tmux, "-S", str(self.socket), "-f", str(conf)]
-        shim.write_text(f'#!/bin/sh\nexec {shlex.join(cmd)} -N "$@"\n')
+        self.broken = self.root / "tmux-broken"
+        shim.write_text(
+            f"#!/bin/sh\n[ ! -e {self.broken} ] || {{ echo 'tmux: broken' >&2; exit 1; }}\n"
+            f'exec {shlex.join(cmd)} -N "$@"\n'
+        )
         shim.chmod(0o755)
         parent = os.getpid()
 
@@ -448,6 +452,7 @@ def run(fixture: Fixture, sshd):
     )
     check("panes keep a working agent after the newest client leaves", probe.returncode == 0)
     stop(second_agent)
+    run_login_end(fixture, a1)
 
     if {"et", "etserver", "etterminal"} <= fixture.tools.keys():
         run_et(fixture)
@@ -457,6 +462,43 @@ def run(fixture: Fixture, sshd):
         run_herdr(fixture)
     else:
         print("=== Herdr: skipped (herdr missing) ===")
+
+
+def run_login_end(fixture, agent):
+    """A detach ends the connection; a multiplexer that cannot start does not."""
+
+    def clients():
+        return set(fixture.tmux("list-clients", "-F", "#{client_tty}").split())
+
+    def ended(pid):
+        done, status = os.waitpid(pid, os.WNOHANG)
+        return (os.waitstatus_to_exitcode(status),) if done else None
+
+    print("=== how an ssh login ends ===")
+    before = clients()
+    pid = fixture.interactive(agent)
+    new = wait_for(lambda: clients() - before)
+    check("an ssh login opens the session", len(new) == 1, repr(new))
+    for tty in new:
+        fixture.tmux("detach-client", "-t", tty)
+    status = wait_for(lambda: ended(pid))
+    check("a detach closes the connection with status 0", status == (0,), repr(status))
+    if not status:
+        report_failure(fixture, pid)
+
+    fixture.broken.touch()
+    pid = fixture.interactive(agent)
+    text = TRANSCRIPTS[pid][0]
+    kept = wait_for(lambda: b"this is a plain shell" in text)
+    check("a login whose tmux cannot start says so", bool(kept))
+    os.write(fixture.clients[pid], b"echo LIVE$((40+2))\r")
+    usable = wait_for(lambda: b"LIVE42" in text)
+    check("that login is a usable shell", bool(usable))
+    if not usable:
+        report_failure(fixture, pid)
+    os.write(fixture.clients[pid], b"exit\r")
+    check("leaving that shell closes the connection", bool(wait_for(lambda: ended(pid))))
+    fixture.broken.unlink()
 
 
 def et_argv(fixture, agent, et_port, command):

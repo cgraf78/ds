@@ -279,6 +279,13 @@ DS_SSH_AUTO_ATTACH=ds         # attach to default "ds" session
 eval "$(ds init bash)"
 ```
 
+Detaching, or ending the session, closes the connection. If the session cannot
+open or ends with an error (tmux is broken, or its server was stopped), the
+login stays in a normal shell and says so, so a broken multiplexer never locks
+you out of a machine. `ds` tries once per login: that shell, and shells started
+from it, do not attach on their own again. The same applies to the connect
+handoff described below.
+
 Skip auto-attach for a single login with `NO_MUX=1`. The older name
 `NO_TMUX=1` works the same way, so existing `SetEnv` lines, `AcceptEnv`
 entries, and launch wrappers keep working; either one also stops the
