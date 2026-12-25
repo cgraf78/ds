@@ -6,9 +6,9 @@
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey)](#install)
 
 `ds` creates and attaches dev sessions, here or on another host, with one
-command (`ds :dev`, `ds myhost:dev`). tmux is the default. Herdr TUI is an
-opt-in alternative. Ordinary remote use needs `ds` installed on both ends.
-Connection methods and share backends are pluggable.
+command (`ds :dev`, `ds myhost:dev`). It opens tmux, or the Herdr TUI where you
+[choose that](#tmux-or-herdr). Ordinary remote use needs `ds` installed on both
+ends. Connection methods and share backends are pluggable.
 
 Unlike tmuxinator or tmuxp, `ds` manages sessions, not layouts, and needs no
 file per project. Unlike sesh or tmux-sessionizer, which pick among local
@@ -62,7 +62,7 @@ ds myhost                       # default session on remote host
 ds myhost -L 3011:3011          # forward local port 3011 → remote 3011 (ssh -L shorthand)
 ds myhost -R 3333:2222          # reverse-forward remote port 3333 → local 2222 (ssh -R shorthand)
 
-ds -l                           # list all sessions on the selected tmux server
+ds -l                           # list all sessions of the selected multiplexer
 ds -l myhost                    # list sessions on remote host
 
 ds --target 'work:notes'         # attach by exact name, never create
@@ -70,7 +70,7 @@ ds myhost --target '@notes'      # attach to a literal name on myhost
 ds -k :dev                      # kill local session "dev"
 ds -k myhost:dev                # kill remote session "dev"
 ds -k --target 'work space'      # kill one session by exact name
-ds -k                           # kill current session (inside tmux)
+ds -k                           # kill current session (inside tmux or Herdr)
 ds --killall                    # kill all ds sessions
 
 ds --share                      # share current session via upterm
@@ -118,6 +118,41 @@ add `ds` status settings.
 one tmux server at a time, normally the current socket inside tmux and the
 default socket outside. They do not scan other sockets.
 
+### tmux or Herdr
+
+`ds` uses `--mux` if you give it, otherwise the multiplexer you are inside
+(local commands only), otherwise `DOTFILES_MUX` (`tmux` or `herdr`) of the
+machine that holds the session, or tmux if that is not set. It never switches to
+the other one by itself: if it can't do what you asked, it stops and says which
+`--mux` can.
+
+So the machine that holds a session decides, not the one you call from:
+`ds myhost`, a plain `ssh myhost` with auto-attach and a `ds` typed there all
+open the same one. Export `DOTFILES_MUX` there in a file that every login shell
+reads, not only interactive ones: `~/.zprofile` or `~/.zshenv` for Zsh, and
+`~/.bash_profile` for Bash. `ds myhost` starts the same shell there as the one you
+call from, so set it for each shell you use. Values other than `tmux` and `herdr`
+are an error.
+
+`ds myhost` needs a current `ds` on the calling machine for this. Over SSH and
+autossh, an older one asks for tmux, or for Herdr if its own `DOTFILES_MUX` says
+so. Over ET it does not pass on an explicit `--mux tmux`.
+
+Both can run at once, so `ds` points to the other one where that helps:
+
+- Before it creates a session other than `ds`, it checks whether the other
+  multiplexer already runs one with that name. If so, it creates nothing and
+  tells you to repeat the command with `--mux`.
+- `-k` and `--target` give the same hint for a name that only runs there.
+- `ds -l` notes on stderr how many sessions the other one runs.
+
+An explicit `--mux` skips these checks. So does an `autossh` link that is already
+running: it repeats the command it was started with.
+
+`--killall`, sharing, and `--no-attach` for a new session work with tmux only.
+A host that uses the [`herdr-remote`](#optional-local-herdr-client) method counts
+as `--mux herdr`, because that method can do nothing else.
+
 ### Herdr TUI
 
 ```bash
@@ -140,15 +175,9 @@ On first launch from your home directory, `ds` also labels Herdr's initial
 workspace `ds` instead of `~` when Python 3 is available. Existing workspaces
 and directory-based labels for projects are unchanged.
 
-Set `DOTFILES_MUX=herdr` on the machine running `ds`. It selects Herdr for
-local session commands outside tmux and for remote attaches like `ds nas`
-or `ds nas:work`. The host's configured transport is unchanged. Use
-`--mux tmux` or `--mux herdr` to override. Plain SSH auto-attach and remote
-management without an explicit mux still use tmux. Remote Herdr supports
-SSH, autossh, ET, and any [connect plugin](#connect-methods) that declares
-Herdr support. With only the preference set, a host whose connect method
-does not declare it keeps attaching to tmux; an explicit `--mux herdr`
-fails instead.
+An explicit `--mux herdr` reaches another host over SSH, autossh, ET, and any
+[connect plugin](#connect-methods) that declares Herdr support. With other
+plugins it fails before connecting.
 When the host already selects ET, `ds myhost` uses it without `-c et`.
 ET uses the same shell-startup handoff as tmux, including the same
 requirements for the remote shell described below. The separate
@@ -162,14 +191,14 @@ ends its live pane processes but does not delete the saved layout. A normal
 `ds :NAME` can restart a stopped session. Use `--target NAME --no-attach` to
 check whether it is running without opening a client.
 
-Inside a Herdr pane, attaching to the verified current session is a no-op.
+Inside a Herdr pane, attaching to the verified current session is a no-op. You
+can open Herdr on another host from there; `Ctrl+B Ctrl+B` then reaches the inner
+one.
 Stock Herdr cannot move an attached client between named sessions from a
 pane. Detach, then run `ds :NAME` from the outer shell. For an SSH or ET
 connection that exits on detach, reconnect with `ds --mux herdr HOST:NAME`.
 
-`--killall`, sharing, and creating a detached server using bare
-`--no-attach` remain tmux-only. Herdr session commands do not silently fall
-back to tmux. `ds init` is shared, and `ds resurrect` stays a tmux hook.
+`ds init` serves both, and `ds resurrect` is a tmux hook.
 
 Remote `-l`, `-k`, `--killall`, and `--no-attach` run the peer's `ds` directly
 over SSH by default. This keeps a later login from picking up a management
@@ -266,11 +295,12 @@ eval "$(ds init zsh)"
 
 This provides Zsh completion plus the same SSH auto-attach behavior.
 Completion offers configured hosts and local `:SESSION` candidates. It
-queries only the selected local multiplexer, never remote hosts.
+queries only the [selected](#tmux-or-herdr) local multiplexer, never remote hosts.
 
 ### Auto-attach on SSH login
 
-Set `DS_SSH_AUTO_ATTACH` **before** the `eval` line to auto-create/attach a tmux session on SSH login:
+Set `DS_SSH_AUTO_ATTACH` **before** the `eval` line to auto-create/attach a session on SSH login, in the
+multiplexer that this machine [selects](#tmux-or-herdr):
 
 ```bash
 DS_SSH_AUTO_ATTACH=ds         # attach to default "ds" session
@@ -279,8 +309,9 @@ eval "$(ds init bash)"
 ```
 
 Detaching, or ending the session, closes the connection. If the session cannot
-open or ends with an error (tmux is broken, or its server was stopped), or you
-press Ctrl-C before it opens, the login stays in a normal shell and says so.
+open or ends with an error (the multiplexer is broken, or its server was
+stopped), or you press Ctrl-C before it opens, the login stays in a normal shell
+and says so, with the command for the other multiplexer if that is installed.
 `ds` tries once per login: that shell, and shells started from it, do not attach
 on their own again. The same applies to the connect handoff described below. A
 server that hangs still holds the login; use `NO_MUX=1` (below) to get past it.
@@ -471,20 +502,17 @@ ARG...`. `REMOTE_CMD` is a shell command that runs the peer `ds`, and the
 trailing words are that `ds` invocation's arguments, one per parameter
 (`ARGS` joins them with spaces for older plugins). Only `REMOTE_CMD`
 carries the fallback for peers that predate host-first addresses; the
-trailing arguments are always the current syntax. A plugin that runs the
-peer `ds` with those arguments itself must also set `DOTFILES_MUX=tmux` in
-that `ds` command's environment, as `REMOTE_CMD` does. The arguments name
-Herdr explicitly when it is selected, and otherwise the peer's own
-preference must not turn a tmux request into Herdr. A plugin that delivers
-the arguments this way can carry remote Herdr sessions. It declares that
-with a capability function:
+trailing arguments are always the current syntax. They name a multiplexer only
+when the user did; without one, the peer `ds` applies its own default, so do not
+set `DOTFILES_MUX` for it. A plugin that delivers the arguments unchanged can
+carry `--mux herdr` and declares that with a capability function:
 
 ```bash
 _connect_mymethod_supports() { [[ "$1" == herdr ]]; }
 ```
 
 Without it, an explicit `--mux herdr` attach for that method fails before
-connecting, and the `DOTFILES_MUX=herdr` preference attaches to tmux.
+connecting.
 `ds` checks this by loading the plugin once more in a subshell, so keep its
 top-level code to definitions. The `autossh` and `et` names need no
 declaration, including a user plugin that replaces the bundled one, so a
@@ -506,10 +534,11 @@ statuses from the management check abort the command before connecting.
 | `et` | Eternal Terminal (persistent connection) |
 | `herdr-remote` | Local Herdr client over OpenSSH, with Herdr selected |
 
-When `termnav` is on `PATH`, tmux attachment through the built-in `ssh`
-method uses `termnav ssh` to preserve navigation back through the connection.
+When `termnav` is on `PATH`, an attach through the built-in `ssh` method without
+`--mux herdr` uses `termnav ssh` to preserve navigation back through the connection.
 Without Termnav, or for management and `--no-attach`, the built-in method uses
-ordinary SSH.
+ordinary SSH. A list runs without a terminal (`ssh -T`), so that the host's notes
+stay out of it.
 
 ## Sharing
 

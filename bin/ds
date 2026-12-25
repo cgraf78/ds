@@ -85,10 +85,10 @@ fi
 ACTION="session"
 AGENT_LINK_ARGS=()
 SESSION=""
+# The multiplexer. Until _choose_mux ran, only an explicit --mux sets it; a
+# request to another host leaves it empty, because that host chooses.
 MUX=""
-# 1 when _resolve_mux chose Herdr from the DOTFILES_MUX preference for a
-# remote attach, rather than an explicit --mux.
-MUX_FROM_PREFERENCE=0
+MUX_EXPLICIT=0
 TARGET_LITERAL=0
 CONNECT_OVERRIDE=""
 HOST=""
@@ -143,7 +143,7 @@ _usage() {
   echo "       ds agent-link status          show the SSH agent link (see the manual)"
   echo ""
   echo "Options:"
-  echo "  --mux tmux|herdr      select a multiplexer (default: tmux)"
+  echo "  --mux tmux|herdr      select a multiplexer (see below)"
   echo "  -c, --connect METHOD   override connect method (ssh, autossh, et, ...)"
   echo "  -L, --forward LOCAL:REMOTE   forward local port to remote (repeatable, ssh -L shorthand)"
   echo "  -R, --reverse REMOTE:LOCAL   forward remote port to local (repeatable, ssh -R shorthand)"
@@ -156,8 +156,12 @@ _usage() {
   echo "For IPv6, quote the address and put the host in brackets, e.g. 'user@[2001:db8::1]:dev'."
   echo "With Herdr, -l lists running names and -k stops one server without deleting its layout."
   echo "Herdr --target requires a running session. Use --no-attach to check without opening a client."
-  echo "Set DOTFILES_MUX=herdr for local Herdr sessions and remote attaches."
-  echo "Remote management uses tmux unless you explicitly select --mux herdr."
+  echo ""
+  echo "ds uses --mux if you give it, otherwise the multiplexer you are inside (local"
+  echo "commands only), otherwise DOTFILES_MUX of the machine that holds the session, or"
+  echo "tmux if that is not set. It never switches to the other one by itself: if it"
+  echo "can't do what you asked, it stops and says which --mux can."
+  echo ""
   echo "Use -c herdr-remote to run the Herdr client locally for a remote attach."
   echo "Bulk kill, sharing, and resurrect are tmux-only."
   echo ""
@@ -461,6 +465,9 @@ INIT_EOF
 # exported marker makes this one attempt per login: no auto-attach after a
 # failed handoff, which would open a different session, and none in shells
 # started from this one. ds clears it, so no server hands it to its panes.
+#
+# A login names no multiplexer: ds applies this machine's own default to it,
+# and the message after a failure says how to open the session in the other one.
 # shellcheck disable=SC2016 # Emitted shell code expands at login.
 _emit_init_login() {
   local close
@@ -470,12 +477,14 @@ _emit_init_login() {
     bash) close='BASH_ENV= exec "$BASH" -c :' ;;
     zsh) close='exec true 2>/dev/null; unsetopt rcs; exit 0' ;;
   esac
+  echo
+  declare -f _choose_mux
   cat <<'INIT_EOF'
 
 # Open this login's session. A session that cannot open or ends with an error
 # leaves a normal shell; otherwise the login ends with the session.
 _ds_login() {
-    local _ds_modes _ds_status=0 _ds_traps
+    local _ds_modes _ds_status=0 _ds_traps _ds_mux _ds_other=tmux
     _ds_modes=$(command stty -g 2>/dev/null) || _ds_modes=
 INIT_EOF
   # Children get the default action back for a trapped signal, unlike for an
@@ -484,7 +493,7 @@ INIT_EOF
     bash) printf '    _ds_traps=$(trap -p INT QUIT)\n' ;;
     zsh) printf '    setopt localoptions localtraps\n' ;;
   esac
-  printf '    trap : INT QUIT\n    DS_SHELL_NAME=%s command ds --mux tmux "$@" || _ds_status=$?\n' "$1"
+  printf '    trap : INT QUIT\n    DS_SHELL_NAME=%s command ds "$@" || _ds_status=$?\n' "$1"
   [[ "$1" != bash ]] || printf '    trap - INT QUIT\n    eval "$_ds_traps"\n'
   printf '    if [[ "$_ds_status" == 0 || "$_ds_status" == 129 ]]; then\n        %s\n    fi\n' "$close"
   cat <<'INIT_EOF'
@@ -495,6 +504,18 @@ INIT_EOF
         printf '\033[>4m\033[=0u\033>\033[0m\r'
     fi
     printf 'ds: the login session ended with status %s; this is a plain shell\n' "$_ds_status" >&2
+    if [[ "${1:-}" == --mux ]]; then
+        _ds_mux="${2:-}"
+        shift 2
+    else
+        _ds_mux=$(_choose_mux "" 2>/dev/null) || :
+    fi
+    [[ "$_ds_mux" != tmux ]] || _ds_other=herdr
+    if command -v "$_ds_other" >/dev/null 2>&1; then
+        printf 'ds: to use the other multiplexer: ds --mux %s' "$_ds_other" >&2
+        (($# == 0)) || printf ' %q' "$@" >&2
+        printf '\n' >&2
+    fi
 }
 INIT_EOF
 }
@@ -1870,31 +1891,191 @@ _inside_herdr() {
   [[ ${HERDR_ENV:-} == 1 || -n ${HERDR_PANE_ID:-} ]]
 }
 
-# Pane variables can leak through a child GUI or through another multiplexer.
-# Require Herdr's terminal identity for implicit routing, especially -k.
-_prefer_herdr() {
-  [[ ${TERM_PROGRAM:-} == herdr && ${HERDR_ENV:-} == 1 && -n ${HERDR_PANE_ID:-} ]] ||
-    [[ -z ${TMUX:-} && ${DOTFILES_MUX:-} == herdr ]]
+# The one rule for tmux or Herdr: print the multiplexer for a command that runs
+# on this machine. $1 is an explicit --mux, or empty.
+#
+# Only the machine that holds the session applies it. A caller forwards an
+# explicit --mux and nothing else, so that machine's own DOTFILES_MUX decides
+# for `ds HOST`, a plain ssh login and a command typed there alike. `ds init`
+# also emits this function for the login message and completion, so it must work
+# in Bash 3.2 and zsh.
+_choose_mux() {
+  if [[ -n "$1" ]]; then
+    printf '%s\n' "$1"
+  # Pane variables can leak through a child GUI or through another multiplexer.
+  # Require Herdr's terminal identity for implicit routing, especially -k.
+  elif [[ "${TERM_PROGRAM:-}" == herdr && "${HERDR_ENV:-}" == 1 && -n "${HERDR_PANE_ID:-}" ]]; then
+    printf 'herdr\n'
+  elif [[ -n "${TMUX:-}" ]]; then
+    printf 'tmux\n'
+  else
+    case "${DOTFILES_MUX:-}" in
+      "" | tmux) printf 'tmux\n' ;;
+      herdr) printf 'herdr\n' ;;
+      *)
+        printf 'ds: DOTFILES_MUX on this host must be tmux or herdr, not %s; --mux works without it\n' \
+          "$DOTFILES_MUX" >&2
+        return 1
+        ;;
+    esac
+  fi
 }
 
-_resolve_mux() {
-  [[ -z "$MUX" ]] || return 0
-  MUX=tmux
-  case "$ACTION" in init | resurrect-*) return 0 ;; esac
-  if [[ -n "$HOST" ]]; then
-    # A remote attach follows the caller's preference, not the mux hosting
-    # their terminal. Keep one-shot remote operations on their legacy path.
-    # A preference is not a request for a particular host: when the host's
-    # connect method cannot carry Herdr, keep the tmux attach it always had.
-    # Deciding here, before the Herdr checks, also keeps it out of their way.
-    if [[ "$ACTION" == session && "$DS_NO_ATTACH" != 1 && -z "$DS_SHARE_VIA" &&
-      ${DOTFILES_MUX:-} == herdr ]] && _host_carries_herdr; then
-      MUX=herdr
-      MUX_FROM_PREFERENCE=1
+# --- The other multiplexer ---
+# A command that finds nothing on the chosen side looks at the other one, so
+# that a session there is named instead of an empty twin being created. An
+# explicit --mux skips this. The answers are hints: a multiplexer that does not
+# answer costs two seconds and a warning, never the command.
+
+_other_mux() {
+  if [[ "$1" == tmux ]]; then printf 'herdr\n'; else printf 'tmux\n'; fi
+}
+
+_mux_display() {
+  if [[ "$1" == herdr ]]; then printf 'Herdr\n'; else printf 'tmux\n'; fi
+}
+
+# Print the output of a query, for at most two seconds: 124 when it ran out of
+# time. A tmux client hands its stdout to the server, and a frozen server keeps
+# it open after the client is gone. So never wait for the end of the output:
+# a NUL marks it, and the status follows.
+_bounded_query() {
+  local pid out="" rc=124
+  {
+    IFS= read -r pid
+    if IFS= read -r -d '' -t 2 out; then
+      IFS= read -r -t 2 rc || rc=124
+    else
+      kill -KILL "$pid" 2>/dev/null
     fi
-  elif _prefer_herdr; then
-    MUX=herdr
+  } < <(
+    exec 2>/dev/null
+    (
+      printf '%s\n' "$BASHPID"
+      exec "$@" </dev/null
+    )
+    printf '\0%s\n' "$?"
+  )
+  printf '%s' "$out"
+  return "$rc"
+}
+
+# Print the names of the running sessions of multiplexer $1, one per line.
+# Fails only when it cannot tell: not installed and no server mean none.
+_mux_names() {
+  local out rc=0
+  command -v "$1" >/dev/null 2>&1 || return 0
+  if [[ "$1" == herdr ]]; then
+    out=$(_bounded_query herdr session list --json) || return 1
+    out=$(_herdr_running .name <<<"$out" 2>/dev/null) || return 1
+  else
+    # As the chosen side, tmux means the server this command would use. From
+    # Herdr it means the default one: a pane can carry a TMUX from elsewhere.
+    out=$(
+      [[ "$MUX" == tmux ]] || unset TMUX TMUX_PANE
+      _bounded_query tmux -u list-sessions -F '#{session_name}'
+    ) || rc=$?
+    ((rc != 124)) || return 1
   fi
+  [[ -z "$out" ]] || printf '%s\n' "$out"
+}
+
+# Whether multiplexer $1 runs a session named exactly $2; 2 when unknown.
+_mux_has() {
+  local names name
+  names=$(_mux_names "$1") || return 2
+  # An empty list is one empty line here. It must not match an empty name.
+  [[ -n "$names" ]] || return 1
+  while IFS= read -r name; do
+    # [[ == ]] honors inherited nocasematch, even with a quoted operand.
+    [ "$2" != "$name" ] || return 0
+  done <<<"$names"
+  return 1
+}
+
+# Say that multiplexer $1 gave no answer about $2.
+_warn_unasked() {
+  local reason=""
+  if [[ "$1" == herdr ]] && ! command -v jq >/dev/null 2>&1; then
+    reason=", because jq is not installed"
+  fi
+  printf 'ds: could not ask %s for %s%s\n' "$(_mux_display "$1")" "$2" "$reason" >&2
+}
+
+# When the other side runs a session $SESSION that the chosen side lacks, say
+# so and return 0. $1 replaces the advice. The hint never spells a whole
+# command: this machine does not know what a remote caller typed, and
+# `ds -k :work` pasted there could stop the caller's own session.
+_hint_other_mux() {
+  local other rc=0
+  ((! MUX_EXPLICIT)) || return 1
+  other=$(_other_mux "$MUX")
+  _mux_has "$other" "$SESSION" || rc=$?
+  ((rc != 2)) || _warn_unasked "$other" "a session named $(printf '%q' "$SESSION")"
+  ((rc == 0)) || return 1
+  printf 'ds: a %s session named %q is running; repeat the command with %s\n' \
+    "$(_mux_display "$other")" "$SESSION" "${1:---mux $other}" >&2
+}
+
+# Fail instead of creating session $SESSION while the other multiplexer runs
+# one with that name. The default session is exempt: every login needs it, and
+# both sides may run one. tmux answers fastest, so ask it first.
+_refuse_twin() {
+  local rc=0 advice
+  [[ "$TARGET_LITERAL" == 0 && "$SESSION" != ds && "$MUX_EXPLICIT" == 0 ]] || return 0
+  command -v "$(_other_mux "$MUX")" >/dev/null 2>&1 || return 0
+  _mux_has tmux "$SESSION" || rc=$?
+  if [[ "$MUX" == tmux ]]; then
+    ((rc == 1)) || return 0
+  else
+    ((rc != 1)) || return 0
+    if ((rc == 2)); then
+      _warn_unasked tmux "a session named $(printf '%q' "$SESSION")"
+      return 0
+    fi
+    # When Herdr cannot tell, go on: it opens an existing session just as well.
+    rc=0
+    _mux_has herdr "$SESSION" || rc=$?
+    ((rc == 1)) || return 0
+  fi
+  # Offer only what can work: Herdr opens no detached or shared session, and
+  # no second client inside its own pane.
+  if [[ "$MUX" == tmux && ("$DS_NO_ATTACH" == 1 || -n "$DS_SHARE_VIA") ]]; then
+    advice="--mux tmux for a new tmux session"
+  elif [[ "$MUX" == herdr ]] && _inside_herdr; then
+    advice="--mux tmux"
+  else
+    advice="--mux $(_other_mux "$MUX"), or with --mux $MUX for a new one"
+  fi
+  ! _hint_other_mux "$advice"
+}
+
+# Report that the chosen multiplexer is not installed here.
+_missing_mux() {
+  local other
+  other=$(_other_mux "$MUX")
+  printf 'ds: %s is not on PATH on this host' "$MUX" >&2
+  if command -v "$other" >/dev/null 2>&1; then
+    printf '; repeat the command with --mux %s to use %s' "$other" "$(_mux_display "$other")" >&2
+  fi
+  printf '\n' >&2
+  return 127
+}
+
+# After a list: note on stderr what the other multiplexer runs.
+_note_other_mux() {
+  local other names count=0 plural=s
+  ((! MUX_EXPLICIT)) || return 0
+  other=$(_other_mux "$MUX")
+  if ! names=$(_mux_names "$other"); then
+    _warn_unasked "$other" "its sessions"
+    return 0
+  fi
+  [[ -n "$names" ]] || return 0
+  while IFS= read -r _; do ((count += 1)); done <<<"$names"
+  ((count != 1)) || plural=
+  printf 'also running: %s %s session%s; repeat with --mux %s to list them\n' \
+    "$count" "$(_mux_display "$other")" "$plural" "$other" >&2
 }
 
 # Herdr's inventory includes stopped layouts and a synthetic default. Only
@@ -1904,16 +2085,22 @@ _herdr_query_active() {
     printf 'ds: jq is required to inspect Herdr sessions\n' >&2
     return 1
   fi
-  local selector="$1" inventory
-  shift
+  local inventory
   inventory=$(command herdr session list --json) || return
+  _herdr_running "$@" <<<"$inventory"
+}
+
+# Apply jq selector $1 to the running sessions of an inventory on stdin.
+_herdr_running() {
+  local selector="$1"
+  shift
   # The jq selector is supplied by this file. Names arrive as --arg data.
   command jq -r "$@" '
     if (.sessions | type == "array") and all(.sessions[];
       (.name | type == "string" and length > 0 and (contains("\n") | not))
       and (.running | type == "boolean"))
     then .sessions[] | select(.running)
-    else error("invalid Herdr session inventory") end | '"$selector" <<<"$inventory" || return 1
+    else error("invalid Herdr session inventory") end | '"$selector" || return 1
 }
 
 _herdr_active_names() {
@@ -1926,6 +2113,7 @@ _herdr_require_active() {
   socket=$(_herdr_query_active 'select(.name == $name) | .socket_path | strings' --arg name "$SESSION") || return
   if [[ -z "$socket" ]]; then
     printf 'ds: no running Herdr session named %q\n' "$SESSION" >&2
+    _hint_other_mux
     return 1
   fi
   # A symlinked socket can make the inventory report an alias as running.
@@ -2046,34 +2234,31 @@ _do_herdr() {
       ;;
   esac
   if [[ -n "$DS_SHARE_VIA" ]]; then
-    printf 'ds: --share-via is tmux-only\n' >&2
+    printf 'ds: --share-via is tmux-only. Use --mux tmux for this action.\n' >&2
     return 1
   fi
   if [[ "$DS_NO_ATTACH" == 1 && ("$ACTION" != session || "$TARGET_LITERAL" != 1) ]]; then
-    printf 'ds: Herdr only supports --no-attach with an existing --target\n' >&2
+    printf 'ds: Herdr only supports --no-attach with an existing --target. Use --mux tmux for this action.\n' >&2
     return 1
   fi
   if [[ "$ACTION" == session && "$TARGET_LITERAL" == 0 ]]; then
     SESSION="${SESSION:-ds}"
   fi
   if [[ -n "$HOST" ]]; then
-    if [[ "$ACTION" == session && "$DS_NO_ATTACH" != 1 ]] && _inside_herdr; then
-      printf 'ds: detach from Herdr before attaching to a remote Herdr session\n' >&2
-      return 1
-    fi
     [[ "$ACTION" != kill ]] || _resolve_session_target
     _remote
     return
   fi
   if ! command -v herdr >/dev/null 2>&1; then
-    printf 'ds: herdr is not on PATH on this host\n' >&2
-    return 127
+    _missing_mux
+    return
   fi
   case "$ACTION" in
     list)
       local names
       names=$(_herdr_active_names) || return
       if [[ -n "$names" ]]; then printf '%s\n' "$names"; else printf 'no active Herdr sessions\n'; fi
+      _note_other_mux
       ;;
     kill)
       if [[ -z "$SESSION" && "$TARGET_LITERAL" != 1 ]]; then
@@ -2085,10 +2270,15 @@ _do_herdr() {
       # Match the exact inventory spelling before talking to a socket. A
       # case-insensitive filesystem could otherwise stop a differently named session.
       _herdr_require_active || return
-      herdr --session "$SESSION" server stop
+      herdr --session "$SESSION" server stop || return
+      printf 'stopped Herdr session %q\n' "$SESSION"
       ;;
     session)
-      if [[ "$DS_NO_ATTACH" == 1 ]]; then _herdr_require_active; else _attach_herdr; fi
+      if [[ "$DS_NO_ATTACH" == 1 ]]; then
+        _herdr_require_active
+      else
+        _refuse_twin && _attach_herdr
+      fi
       ;;
   esac
 }
@@ -2155,6 +2345,7 @@ _do_kill() {
   if ! _tmux_valid_identity "$identity"; then
     printf "ds: no session '%s' — active sessions:\n" "$SESSION" >&2
     _do_list >&2
+    _hint_other_mux
     return 1
   fi
   _kill_target "$name" "$identity"
@@ -2384,6 +2575,7 @@ _do_session() {
   if [[ "$TARGET_LITERAL" == 1 ]]; then
     if [[ -z "$row" ]]; then
       printf "ds: no session '%s' on the selected tmux server\n" "$SESSION" >&2
+      _hint_other_mux
       return 1
     fi
   else
@@ -2409,7 +2601,7 @@ _do_session() {
 _emit_session_completion() {
   printf '_ds_bare_session_re=%s\n' "$(_shell_literal "$_DS_BARE_SESSION_RE")"
   printf '_ds_address_host_re=%s\n' "$(_shell_literal "$_DS_ADDRESS_HOST_RE")"
-  declare -f _prefer_herdr _herdr_query_active _herdr_active_names
+  declare -f _herdr_query_active _herdr_running _herdr_active_names
   cat <<'INIT_EOF'
 
 _ds_completion_sessions() {
@@ -2509,7 +2701,8 @@ _ds_completion_target_mode() {
             *) remote=1 ;;
         esac
     done
-    if [[ -z "$mux" && "$remote" != 1 ]] && _prefer_herdr; then mux=herdr; fi
+    # Another machine applies its own default, so both sides stay on offer.
+    [[ "$remote" == 1 || "$needs_remote" == 1 ]] || mux=$(_choose_mux "$mux" 2>/dev/null) || :
     can_target=0
     if [[ -z "$session_kind" && "$share_via" == 0 && ( "$action" == session || "$action" == kill ) ]]; then
         can_target=1
@@ -2722,7 +2915,7 @@ unset _ds_f _ds_arg _ds_args
 # NO_MUX=1 (or NO_TMUX=1)    → skip auto-attach for this login
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
-      printf 'if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && $- == *i* && -n "$SSH_CONNECTION" && %s && -n "${SSH_TTY:-}" ]] && command -v tmux &>/dev/null; then\n' \
+      printf 'if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && $- == *i* && -n "$SSH_CONNECTION" && %s && -n "${SSH_TTY:-}" ]] && { command -v tmux || command -v herdr; } &>/dev/null; then\n' \
         "$(_init_login_test)"
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
@@ -2925,7 +3118,7 @@ unset _ds_f _ds_arg _ds_args _ds_ready
 # NO_MUX=1 (or NO_TMUX=1)    → skip auto-attach for this login
 INIT_EOF
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
-      printf 'if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && -o interactive && -n "$SSH_CONNECTION" && %s && -n "${SSH_TTY:-}" ]] && command -v tmux >/dev/null 2>&1; then\n' \
+      printf 'if [[ -n "${DS_SSH_AUTO_ATTACH:-}" && -z "$TMUX" && "${HERDR_ENV:-}" != 1 && -o interactive && -n "$SSH_CONNECTION" && %s && -n "${SSH_TTY:-}" ]] && { command -v tmux || command -v herdr; } >/dev/null 2>&1; then\n' \
         "$(_init_login_test)"
       printf '    if ! %s; then\n' "$(_init_queued_probe "$shell")"
       # shellcheck disable=SC2016 # Emitted shell code expands at login.
@@ -3019,14 +3212,15 @@ _DS_PEER_LEGACY_NEEDS=()
 # `$'...'`, which a POSIX login shell rejects. Remove this branch once no
 # peer older than a81d746 (2026-12-06) remains.
 _remote_ds_command() {
-  local args_q legacy_q need need_q guards=""
+  local args_q legacy_q need need_q guards="" legacy_mux=""
   printf -v args_q '%q ' "$@"
   # shellcheck disable=SC2016 # These variables expand in the remote login shell.
   printf '%s' \
-    'remote_ds=$(command -v ds 2>/dev/null) && [ -x "$remote_ds" ] || { printf "%s\n" "ds: not found on remote PATH" >&2; exit 127; }; ' \
-    'export DOTFILES_MUX=tmux; '
+    'remote_ds=$(command -v ds 2>/dev/null) && [ -x "$remote_ds" ] || { printf "%s\n" "ds: not found on remote PATH" >&2; exit 127; }; '
   if ((${#_DS_PEER_LEGACY_ARGS[@]})); then
     printf -v legacy_q '%q ' "${_DS_PEER_LEGACY_ARGS[@]}"
+    # Such a peer may not know --mux; those that have Herdr read this instead.
+    [[ "$MUX" != tmux ]] || legacy_mux='export DOTFILES_MUX=tmux; '
     for need in "${_DS_PEER_LEGACY_NEEDS[@]}"; do
       case "$need" in
         --target) need_q='--target x -h' ;;
@@ -3038,7 +3232,7 @@ _remote_ds_command() {
     # shellcheck disable=SC2016 # These variables expand in the remote login shell.
     printf '%s' \
       'if ds_usage=$("$remote_ds" @x -h </dev/null 2>/dev/null) && case $ds_usage in *"ds [session] [@host]"*) true ;; *) false ;; esac; then ' \
-      "${guards}exec \"\$remote_ds\" ${legacy_q}; fi; "
+      "${guards}${legacy_mux}exec \"\$remote_ds\" ${legacy_q}; fi; "
   fi
   printf '%s' "exec \"\$remote_ds\" ${args_q}"
 }
@@ -3051,7 +3245,12 @@ _remote_herdr() {
     return 1
   fi
   if [[ "$MUX" != herdr ]]; then
-    printf 'ds: herdr-remote requires --mux herdr or DOTFILES_MUX=herdr\n' >&2
+    printf 'ds: herdr-remote only carries Herdr. For --mux tmux, choose another connect method, such as -c ssh.\n' >&2
+    return 1
+  fi
+  # This client runs here, and Herdr refuses to run one inside its own pane.
+  if _inside_herdr; then
+    printf 'ds: detach from Herdr before using herdr-remote, or use -c ssh\n' >&2
     return 1
   fi
   if ((${#FORWARDS[@]} || ${#R_FORWARDS[@]})); then
@@ -3079,34 +3278,20 @@ _remote_herdr() {
 # 0 for the feature `herdr`. The probe loads the plugin in a subshell: the
 # connection step loads it for real, and a second load in this shell could
 # rerun top-level side effects or defeat a load guard. Its stderr stays
-# visible so a broken plugin reports its own error. The answer is cached per
-# method because both _resolve_mux and _remote ask. A missing plugin is left
+# visible so a broken plugin reports its own error. A missing plugin is left
 # to the connection step, which reports it.
-_DS_HERDR_PROBE_METHOD=""
-_DS_HERDR_PROBE_RESULT=1
 _connect_carries_herdr() {
   local method="$1" plugin
   case "$method" in
     ssh | autossh | et | herdr-remote | -) return 0 ;;
   esac
   plugin=$(_find_plugin "connect-${method}.sh") || return 0
-  if [[ "$_DS_HERDR_PROBE_METHOD" != "$method" ]]; then
-    _DS_HERDR_PROBE_RESULT=0
-    (
-      # shellcheck source=/dev/null
-      . "$plugin"
-      declare -F "_connect_${method}_supports" >/dev/null &&
-        "_connect_${method}_supports" herdr
-    ) </dev/null >/dev/null || _DS_HERDR_PROBE_RESULT=1
-    _DS_HERDR_PROBE_METHOD="$method"
-  fi
-  return "$_DS_HERDR_PROBE_RESULT"
-}
-
-# Return 0 when the connect method selected for $HOST carries remote Herdr.
-_host_carries_herdr() {
-  lookup_host "$HOST" || true
-  _connect_carries_herdr "${CONNECT_OVERRIDE:-$CONNECT}"
+  (
+    # shellcheck source=/dev/null
+    . "$plugin"
+    declare -F "_connect_${method}_supports" >/dev/null &&
+      "_connect_${method}_supports" herdr
+  ) </dev/null >/dev/null
 }
 
 # A reconnect can replay a command, and a failed login can leave a handoff
@@ -3159,8 +3344,8 @@ _remote() {
     _remote_herdr
     return
   fi
-  # Only an explicit --mux herdr can reach here with a method that cannot
-  # carry it; the preference already kept such hosts on tmux.
+  # The host applies its own default, so only an explicit --mux herdr depends
+  # on the method passing it on.
   if [[ "$MUX" == herdr ]] && ! _connect_carries_herdr "$CONNECT"; then
     printf 'ds: connect method %s does not support remote Herdr; use ssh, autossh, et, or a plugin that supports herdr\n' "$CONNECT" >&2
     exit 1
@@ -3173,16 +3358,11 @@ _remote() {
   local plugin_session="$SESSION"
   local remote_session="$SESSION"
 
-  # The ET login hook prepends its tmux default. Carry the resolved Herdr
-  # choice in argv so both transports reach the same backend on the peer.
-  if [[ "$MUX" == herdr ]]; then
-    args+=(--mux herdr)
-    # A preference is not a request for a particular host: a legacy peer
-    # gets a plain (tmux) attach. That includes the short pre-a81d746
-    # window that already had --mux herdr; those peers used to reject the
-    # request outright. Only an explicit --mux herdr needs a peer that
-    # supports it.
-    if [[ "$MUX_FROM_PREFERENCE" != 1 ]]; then
+  # Pass on an explicit choice and nothing else: without one, the host applies
+  # its own default (_choose_mux).
+  if [[ -n "$MUX" ]]; then
+    args+=(--mux "$MUX")
+    if [[ "$MUX" == herdr ]]; then
       legacy+=(--mux herdr)
       peer_needs+=(--mux)
     fi
@@ -3280,6 +3460,9 @@ _remote() {
   case "$CONNECT" in
     ssh)
       local -a ssh_cmd=(ssh)
+      # A terminal would mix the host's notes on stderr into its list.
+      local tty=-t
+      [[ "$ACTION" != list ]] || tty=-T
       # Scripts do not inherit the interactive shell's `ssh` wrapper. Opt in
       # here for attached sessions so nested tmux can navigate back through
       # Termnav's parent relay, without requiring Termnav for ordinary SSH.
@@ -3287,7 +3470,7 @@ _remote() {
         command -v termnav >/dev/null 2>&1; then
         ssh_cmd=(termnav ssh)
       fi
-      exec "${ssh_cmd[@]}" -t "${ssh_fwd[@]+"${ssh_fwd[@]}"}" -- "$HOST" "$remote_cmd"
+      exec "${ssh_cmd[@]}" "$tty" "${ssh_fwd[@]+"${ssh_fwd[@]}"}" -- "$HOST" "$remote_cmd"
       ;;
     *)
       # shellcheck source=/dev/null
@@ -3331,7 +3514,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --mux)
       case "${2:-}" in
-        tmux | herdr) MUX="$2" ;;
+        tmux | herdr) MUX="$2" MUX_EXPLICIT=1 ;;
         *)
           echo "ds: --mux requires tmux or herdr" >&2
           exit 1
@@ -3550,7 +3733,20 @@ if [[ ${#R_FORWARDS[@]} -gt 0 && -z "$HOST" ]]; then
   exit 1
 fi
 
-_resolve_mux
+if [[ -n "$HOST" ]]; then
+  # That machine chooses. A host reached through herdr-remote counts as an
+  # explicit --mux herdr, because that method can do nothing else.
+  if [[ -z "$MUX" ]]; then
+    lookup_host "$HOST" || true
+    [[ "${CONNECT_OVERRIDE:-$CONNECT}" != herdr-remote ]] || MUX=herdr
+  fi
+else
+  case "$ACTION" in
+    # Shell startup and tmux's own hooks involve no choice.
+    init | resurrect-*) MUX="${MUX:-tmux}" ;;
+    *) MUX=$(_choose_mux "$MUX") || exit 1 ;;
+  esac
+fi
 if [[ "$MUX" == herdr ]]; then
   _do_herdr
   exit $?
@@ -3619,6 +3815,14 @@ elif [[ "$ACTION" == "share" || "$ACTION" == "unshare" || "$ACTION" == "list" ||
   unset _sb _sbn
 fi
 
+if [[ "$ACTION" == session ]]; then
+  if ! command -v tmux >/dev/null 2>&1; then
+    _missing_mux
+    exit
+  fi
+  _refuse_twin || exit 1
+fi
+
 # A new local tmux client is about to attach: move the agent link to its
 # agent before any server or session is created, so everything inherits
 # the link rather than this connection's own socket.
@@ -3632,6 +3836,7 @@ case "$ACTION" in
     ;;
   list)
     _do_list
+    _note_other_mux
     ;;
   kill)
     _do_kill

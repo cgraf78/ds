@@ -148,7 +148,7 @@ class NativeRemote(FixtureCase):
     def test_native_remote_does_not_silently_switch_a_tmux_request(self) -> None:
         result = self.ds("host.example", "-c", "herdr-remote", "--mux", "tmux")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("--mux herdr", result.stderr)
+        self.assertIn("only carries Herdr", result.stderr)
         self.assertEqual(self.calls("herdr"), [])
         self.assertEqual(self.calls("ssh"), [])
 
@@ -161,13 +161,20 @@ class NativeRemote(FixtureCase):
         self.assertEqual(self.calls("herdr"), [])
         self.assertEqual(self.calls("ssh"), [])
 
-    def test_host_profile_uses_ssh_and_default_mux_for_management(self) -> None:
+    def test_host_profile_uses_ssh_and_herdr_for_management(self) -> None:
         (self.config / "connect.conf").write_text("studio.example herdr-remote\n")
         result = self.ds("-l", "studio.example", DOTFILES_MUX="herdr")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("herdr"), [])
-        self.assertEqual(self.calls("ssh")[:3], ["-t", "--", "studio.example"])
-        self.assertNotIn("herdr", self.calls("ssh")[-1])
+        self.assertEqual(self.calls("ssh")[:3], ["-T", "--", "studio.example"])
+        # This method can only open Herdr, so its management means Herdr too.
+        self.assertIn(r"--mux\ herdr\ -l", self.calls("ssh")[-1])
+
+    def test_a_herdr_pane_cannot_start_a_second_local_client(self) -> None:
+        result = self.pty_ds(*ATTACH, HERDR_ENV="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("detach from Herdr before using herdr-remote", result.stdout + result.stderr)
+        self.assertEqual(self.calls("herdr"), [])
 
     def test_explicit_herdr_management_uses_remote_ds_over_ssh(self) -> None:
         for args, expected in (

@@ -97,7 +97,8 @@ real_tmux "$@"
         for args, operation in ((("-l", "fixture"), "-l"), (("-k", "fixture:work"), r"-k\ :work")):
             with self.subTest(args=args):
                 argv = self.ds(*args).stdout.splitlines()
-                self.assertEqual(argv[:3], ["-t", "--", "fixture"])
+                # A list runs without a terminal, which would mix in the notes.
+                self.assertEqual(argv[:3], ["-T" if "-l" in args else "-t", "--", "fixture"])
                 self.assertIn(operation, argv[3])
                 self.assertNotIn("fixture", argv[3])
 
@@ -129,7 +130,7 @@ real_tmux "$@"
         for host in ("init", "resurrect"):
             with self.subTest(host=host):
                 args = self.ds("-l", host).stdout.splitlines()
-                self.assertEqual(args[:3], ["-t", "--", host])
+                self.assertEqual(args[:3], ["-T", "--", host])
                 args = self.ds(f"{host}:", "--no-attach").stdout.splitlines()
                 self.assertEqual(args[:3], ["-t", "--", host])
                 self.assertIn(":ds", args[3])
