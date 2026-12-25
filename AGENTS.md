@@ -17,8 +17,7 @@ Single-file CLI (`bin/ds`) plus plugins. Plugin discovery
   Built-in: `ssh`, `herdr-remote`. Bundled: `autossh`, `et`. Other
   plugins carry remote Herdr only if `_connect_<method>_supports herdr`
   succeeds (`_connect_carries_herdr`, probed in a subshell). Otherwise
-  an explicit `--mux herdr` fails in `_remote`, and `_resolve_mux` keeps
-  the `DOTFILES_MUX` preference on tmux for that host.
+  an explicit `--mux herdr` fails in `_remote`.
 - **Share backends** (`share-<backend>.sh`): `_share_start`,
   `_share_stop`, `_share_info`, `_share_running`,
   `_share_current_session`, `_share_load_config`. Bundled: `upterm`.
@@ -33,6 +32,16 @@ runs the remote `ds` via a login shell (`_remote_ds_command`); `et`
 seeds an `attach-next` file over ssh that the remote `ds init` snippet
 consumes. The opt-in `herdr-remote` method runs `herdr --remote` on the
 caller and leaves transport policy to OpenSSH.
+
+`_choose_mux` is the only place that picks tmux or Herdr: explicit `--mux`,
+then the multiplexer a local command runs in, then `DOTFILES_MUX`, then
+tmux. Only the machine that holds the session runs it. `_remote`, the
+connect handoff and the login hook pass on an explicit `--mux` and never
+set `DOTFILES_MUX` for the peer, except for a peer too old for `--mux`. An
+action that the chosen one lacks fails and names the `--mux` that can.
+`_refuse_twin`, `_hint_other_mux` and `_note_other_mux` ask the other one,
+with a two-second limit, and only without an explicit `--mux`.
+`tests/mux-choice.py` holds the table.
 
 State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/ds/` (mode
 `0700`); `DS_STATE_DIR` overrides it.
@@ -61,6 +70,9 @@ Hook and background modes stay silent and exit 0.
   wait out a restore; that option name is a cross-repo contract.
 - `support/install-checkout.sh` must stay Bash 3.2-safe: it runs under
   macOS system Bash before checking that Bash 4+ is first on `PATH`.
+- Running `autossh` links repeat the command they were started with
+  (`FROZEN` in `tests/mux-choice.py`), so `DOTFILES_MUX=tmux` with `:ds`
+  must keep attaching to the existing tmux session `ds`.
 - The parser must keep rejecting `ds @x -h` without printing usage, and
   accepting `--target x -h` and `--mux tmux -h`: `_remote_ds_command`
   probes a peer that way to detect one older than host-first addresses

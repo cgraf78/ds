@@ -51,7 +51,7 @@ ds \- create and attach to local or remote dev sessions
 .IR path ]
 .SH DESCRIPTION
 .B ds
-creates development sessions locally or on remote hosts. tmux is the default.
+creates development sessions locally or on remote hosts, in tmux or Herdr.
 With no address, attach locally to the default session named
 .BR ds .
 Specify a remote host as
@@ -98,19 +98,32 @@ Herdr commands that inspect the session inventory or verify the current pane req
 .B jq
 on the session host.
 .PP
-Set
-.B DOTFILES_MUX=herdr
-on the initiating machine to prefer Herdr for local session commands outside
-tmux and for remote attaches such as
-.BR "ds nas" .
-The host's configured transport is unchanged. Plain SSH auto-attach and
-unqualified remote management still use tmux, as does a remote attach whose
-connect plugin does not declare Herdr support. An explicit mux flag overrides
-the preference.
+.B ds
+uses
+.B --mux
+if you give it, otherwise the multiplexer you are inside (local commands only),
+otherwise
+.B DOTFILES_MUX
+of the machine that holds the session, or tmux if that is not set.
+It never switches to the other one by itself: if it can't do what you asked,
+it stops and says which
+.B --mux
+can.
+.PP
+Without
+.BR --mux ,
+ds creates no session, other than the default one, whose name the other multiplexer already runs; it
+stops with a hint instead. A host that uses the
+.B herdr-remote
+method counts as
+.BR "--mux herdr" .
 .TP
 .BR -l ", " --list
 List all sessions on the selected tmux server, including native tmux sessions.
 In Herdr, print the exact names of running native sessions, one per line.
+Without
+.BR --mux ,
+a note on stderr counts the sessions of the other multiplexer.
 .TP
 .BR -k ", " --kill
 Stop the named session, or the current session when run inside a verified
@@ -183,9 +196,9 @@ Host-to-connection-method rules. Files are additive and read in order.
 .TP
 .I connect-<method>.sh
 User connection method plugins. A plugin that runs the peer ds with its
-arguments unchanged, and with
-.B DOTFILES_MUX=tmux
-in that command's environment, declares remote Herdr support by defining
+arguments unchanged declares that it can carry
+.B --mux herdr
+by defining
 .B _connect_<method>_supports
 to return success for
 .BR herdr .
@@ -198,6 +211,14 @@ check abort the command.
 .I share-<backend>.sh
 User share backend plugins.
 .SH ENVIRONMENT
+.TP
+.B DOTFILES_MUX
+The multiplexer that this machine uses for its sessions without
+.BR --mux :
+.B tmux
+(the default) or
+.BR herdr .
+Other values are an error. Export it in a file that every login shell reads.
 .TP
 .B XDG_CONFIG_HOME
 Absolute base directory for user configuration. When unset, empty, or relative, defaults to

@@ -313,6 +313,7 @@ class CompletionTest(FixtureCase):
                             "ds --mux herdr :stop\t",
                             "ds --mux herdr remote:red\t",
                             "export DOTFILES_MUX=herdr",
+                            "ds hostsample --no-a\t",
                             "ds :red\t",
                             "ds --mux tmux :alpha\t",
                         ],
@@ -325,6 +326,8 @@ class CompletionTest(FixtureCase):
                         ["--mux", "herdr", "--target", "-helper"],
                         ["--mux", "herdr", ":stop"],
                         ["--mux", "herdr", "remote:red"],
+                        # The host applies its own default, so tmux stays on offer.
+                        ["hostsample", "--no-attach"],
                         [":redriver"],
                         ["--mux", "tmux", ":alpha-native"],
                     ],

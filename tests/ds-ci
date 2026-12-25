@@ -32,6 +32,7 @@ CDPATH=. bash tests/agent-link-test
 if command -v python3 >/dev/null 2>&1; then
   python3 tests/herdr-remote.py
   python3 tests/native-targets.py
+  python3 tests/mux-choice.py
   python3 tests/target-completion.py
   python3 tests/fixture-cleanup.py
   python3 tests/fixture-tools.py
