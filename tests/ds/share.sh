@@ -2385,6 +2385,8 @@ if [[ -n "$REAL_PYTHON3" ]]; then
   _share_access_ask "no" 1 0 "${_share_access_pty[@]}" $'n\n' -- "${_share_access_ds[@]}"
   _share_access_ask "another letter" 1 0 "${_share_access_pty[@]}" $'x\n' -- "${_share_access_ds[@]}"
   _share_access_ask "yes" 0 1 "${_share_access_pty[@]}" $'y\n' -- "${_share_access_ds[@]}"
+  # Its share outlives the command, and `ds` asks nothing while one runs.
+  DS_STATE_DIR="$_share_access_state" DS_UPTERM_PID_FILE="" _share_stop ds >/dev/null 2>&1 || true
   # The other question: a server of one's own without a known key.
   _share_access_warning="without host key"
   _share_access_settings=(DS_UPTERM_HOST=relay.example:22 DS_UPTERM_GITHUB_USER=testuser)
