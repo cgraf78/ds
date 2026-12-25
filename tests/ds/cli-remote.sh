@@ -380,6 +380,10 @@ _attach_probe_run "" "$BASH" --noprofile --norc -i -c 'source "$1"' bash "$bash_
 _assert_eq "ds init bash: idle stdin still attaches" "ATTACH :ds" "$(cat "$attach_probe_log")"
 _assert_attach_probe_quiet "ds init bash: idle login prints no snippet errors"
 # shellcheck disable=SC2016 # $1 expands inside the test shell program.
+_attach_probe_run "" /usr/bin/env DS_SSH_AUTO_ATTACH=work "$BASH" --noprofile --norc -i -c \
+  'source "$1"' bash "$bash_init_file"
+_assert_eq "ds init bash: DS_SSH_AUTO_ATTACH names the session" "ATTACH :work" "$(cat "$attach_probe_log")"
+# shellcheck disable=SC2016 # $1 expands inside the test shell program.
 _attach_probe_run "" /usr/bin/env TMUX=/tmp/ds-test-tmux,1,0 "$BASH" --noprofile --norc -i \
   -c 'source "$1"; printf "CONTINUED\n"' bash "$bash_init_file"
 _assert_eq "ds init bash: TMUX skips auto-attach" "|CONTINUED" \
@@ -671,6 +675,26 @@ _assert_login_end() {
     printf 'echo LOGOUT-FILE-RAN\n' | tee "$home/.zlogout" >"$home/.bash_logout"
     # Ubuntu's system zshrc runs compinit, which asks about unsafe folders.
     echo 'skip_global_compinit=1' >"$home/.zshenv"
+    # A session that fails leaves the terminal's modes and the user's own
+    # Ctrl-C handler as they were. `stty -g` cannot tell: macOS sets PENDIN in
+    # it after each change.
+    local own
+    own=$(_tmpdir)
+    {
+      printf 'PATH=%q:/usr/bin:/bin\n' "$login_end_bin"
+      printf '%s\n' "trap 'echo OWN-TRAP' INT"
+      cat "$init_file"
+      # shellcheck disable=SC2016 # Expands inside the login shell.
+      printf '%s\n' 'case " $(stty -a | tr "\n\t" "  ") " in *" -echo "* | *" -icanon "*) ;; *) echo MODES-KEPT ;; esac' \
+        'kill -INT $$' 'exit 7'
+    } | tee "$own/.zshrc" >"$own/.bash_profile"
+    cp "$home/.zshenv" "$own/"
+    rc=0
+    out=$(/usr/bin/env "${attach_probe_env[@]}" "${login_env[@]}" HOME="$own" ZDOTDIR="$own" DS_STUB_STATUS=1 \
+      DS_STUB_STTY=1 "$REAL_PYTHON3" -I "$SCRIPT_DIR/pty-login.py" --timeout 10 "" -- "$shell_path" -l 2>&1) || rc=$?
+    _assert_eq "ds init $label: a login goes on after a failed session that changed the terminal" 7 "$rc"
+    _assert_contains "ds init $label: a failed session gives the terminal its modes back" MODES-KEPT "$out"
+    _assert_contains "ds init $label: a failed session keeps the user's INT trap" OWN-TRAP "$out"
     for status in 0 1 INT; do
       rc=0
       : >"$handoff_log"
@@ -700,6 +724,8 @@ login_end_bin=$(_tmpdir)
 # shellcheck disable=SC2016 # Expands inside the stub.
 {
   printf '#!%s\nprintf "ds %%s\\n" "$*" >>"$DS_HANDOFF_LOG"\n' "$BASH"
+  # A client that dies leaves the terminal in its own modes.
+  printf '[[ -z "${DS_STUB_STTY:-}" ]] || stty -echo -icanon\n'
   # A terminal sends Ctrl-C to the login shell and to ds alike.
   printf '[[ "${DS_STUB_STATUS:-0}" != INT ]] || kill -INT "$PPID" "$$"\nexit "${DS_STUB_STATUS:-0}"\n'
 } >"$login_end_bin/ds"
@@ -833,6 +859,10 @@ if [[ -n "$REAL_ZSH" ]]; then
   _attach_probe_run "" "$REAL_ZSH" -fic 'source "$1"' zsh "$zsh_init_file"
   _assert_eq "ds init zsh: idle stdin still attaches" "ATTACH :ds" "$(cat "$attach_probe_log")"
   _assert_attach_probe_quiet "ds init zsh: idle login prints no snippet errors"
+  # shellcheck disable=SC2016 # $1 expands inside the zsh program.
+  _attach_probe_run "" /usr/bin/env DS_SSH_AUTO_ATTACH=work "$REAL_ZSH" -fic 'source "$1"' \
+    zsh "$zsh_init_file"
+  _assert_eq "ds init zsh: DS_SSH_AUTO_ATTACH names the session" "ATTACH :work" "$(cat "$attach_probe_log")"
   # shellcheck disable=SC2016 # $1 expands inside the zsh program.
   _attach_probe_run "" /usr/bin/env TMUX=/tmp/ds-test-tmux,1,0 "$REAL_ZSH" -fic \
     'source "$1"; print CONTINUED' zsh "$zsh_init_file"
@@ -1704,7 +1734,8 @@ _assert_contains "ssh remote: host" "SSH_HOST=server1" "$remote_log"
 _assert_contains "ssh remote: resolves ds through PATH" 'command\ -v\ ds' "$remote_log"
 # shellcheck disable=SC2016 # The assertion checks remote-shell source text.
 _assert_contains "ssh remote: runs resolved ds" 'exec\ \"\$remote_ds\"' "$remote_log"
-_assert_contains "ssh remote: passes session name" 'dev' "$remote_log"
+# shellcheck disable=SC2016 # The assertion checks remote-shell source text.
+_assert_contains "ssh remote: passes session name" 'exec\ \"\$remote_ds\"\ :dev\ ' "$remote_log"
 _assert_contains "ssh remote: defaults to bash login shell" "DS_SHELL_NAME=bash bash -lc" "$remote_log"
 _assert_contains "ssh remote: bash login shell gets both opt-out names" \
   "NO_MUX=1 NO_TMUX=1 DS_SHELL_NAME=bash bash -lc" "$remote_log"
@@ -2244,7 +2275,8 @@ _assert_contains "local-only host: error" "local-only" "$result"
 # Test list action on remote
 result=$(_run_remote "HOST=server1 ACTION=list CONNECT_OVERRIDE=")
 remote_log=$(cat "$REMOTE_LOG" 2>/dev/null || true)
-_assert_contains "remote list: passes -l" "-l" "$remote_log"
+# shellcheck disable=SC2016 # The assertion checks remote-shell source text.
+_assert_contains "remote list: passes -l" 'exec\ \"\$remote_ds\"\ -l\ ' "$remote_log"
 
 # Test kill action on remote
 result=$(_run_remote "HOST=server1 ACTION=kill SESSION=dev-myproject \

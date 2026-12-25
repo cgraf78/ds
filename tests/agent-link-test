@@ -316,8 +316,10 @@ os.waitpid(pid, 0)
       zsh) runner=("$(command -v zsh)" -f -i -c) ;;
     esac
     rm -f "$LINK"
-    SSH_AUTH_SOCK="$A2" PATH="$NOCMD" HISTFILE=/dev/null python3 -I "$SCRIPT_DIR/pty-login.py" \
-      --timeout 10 "true"$'\n' -- "${runner[@]}" "$block"$'\n''read -r _line' >/dev/null 2>&1 || true
+    # shellcheck disable=SC2016 # Expands inside the login shell.
+    out=$(SSH_AUTH_SOCK="$A2" PATH="$NOCMD" HISTFILE=/dev/null python3 -I "$SCRIPT_DIR/pty-login.py" \
+      --timeout 10 "true"$'\n' -- "${runner[@]}" "$block"$'\n''read -r _line; printf "READ <%s>\n" "$_line"' 2>&1) || true
+    _assert_contains "$shell init: the login with a queued command ran" "READ <true>" "$out"
     sleep 1
     _assert_eq "$shell init: a queued command on the terminal never repairs the link" "" "$(_target)"
   done
