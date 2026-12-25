@@ -388,6 +388,122 @@ if [[ $_racy_lock_status == 2 ]]; then
   DS_STATE_DIR="$_racy_upterm_state" _upterm_release_operation_lock "$_racy_upterm_owner"
 fi
 
+# Handing the lock over must never look like damage to the next operation.
+_lock_status=0
+_upterm_operation_lock_file "$_racy_upterm_lock" _racy_upterm_file || _lock_status=$?
+_assert_exit "Upterm lifecycle: a lock released before the check is only busy" 2 "$_lock_status"
+_lock_status=0
+(
+  # shellcheck disable=SC2329 # acquisition publishes the owner through mv.
+  mv() {
+    local seen="" status=0
+    _upterm_operation_lock_file "$_racy_upterm_lock" seen || status=$?
+    printf '%s %s\n' "$status" "$seen" >"$_racy_upterm_state/before-publish"
+    command mv "$@"
+  }
+  _racy_upterm_published=""
+  DS_STATE_DIR="$_racy_upterm_state" _upterm_acquire_operation_lock _racy_upterm_published
+  DS_STATE_DIR="$_racy_upterm_state" _upterm_release_operation_lock "$_racy_upterm_published"
+) || _lock_status=$?
+_assert_exit "Upterm lifecycle: a published owner can be released" 0 "$_lock_status"
+_assert_file_content "Upterm lifecycle: no half-written owner is visible" \
+  "2 " "$_racy_upterm_state/before-publish"
+_lock_status=0
+[[ ! -e "$_racy_upterm_lock" ]] || _lock_status=1
+_assert_exit "Upterm lifecycle: release leaves no lock" 0 "$_lock_status"
+
+# An owner that dies right after publishing its record can be recovered.
+(
+  # shellcheck disable=SC2329 # acquisition sets the modes after publishing.
+  chmod() {
+    [[ "${*: -1}" != "$_racy_upterm_lock"* ]] || kill -KILL "$BASHPID"
+    command chmod "$@"
+  }
+  _racy_upterm_published=""
+  DS_STATE_DIR="$_racy_upterm_state" _upterm_acquire_operation_lock _racy_upterm_published
+) 2>/dev/null || true
+_lock_status=0
+[[ -d "$_racy_upterm_lock" ]] || _lock_status=1
+_assert_exit "Upterm lifecycle: the dead owner left its lock" 0 "$_lock_status"
+_lock_status=0
+_racy_upterm_owner=""
+DS_STATE_DIR="$_racy_upterm_state" _upterm_acquire_operation_lock _racy_upterm_owner ||
+  _lock_status=$?
+_assert_exit "Upterm lifecycle: an owner that died after publishing is replaced" 0 "$_lock_status"
+if ((_lock_status == 0)); then
+  DS_STATE_DIR="$_racy_upterm_state" _upterm_release_operation_lock "$_racy_upterm_owner"
+else
+  rm -rf "$_racy_upterm_lock"
+fi
+
+# Every kill takes the lock, so kills at the same time have to wait for it.
+# The holder is this shell; the waiting stop runs in a child.
+# shellcheck disable=SC2329 # _upterm_run_stop calls it.
+_racy_upterm_stopped() { : >"$_racy_upterm_state/stopped"; }
+_racy_upterm_stop() {
+  DS_STATE_DIR="$_racy_upterm_state" _UPTERM_STOP_WAIT_SECONDS="$1" \
+    _upterm_run_stop _racy_upterm_stopped
+}
+_racy_upterm_hold() {
+  rm -f "$_racy_upterm_state/stopped"
+  DS_STATE_DIR="$_racy_upterm_state" _upterm_acquire_operation_lock _racy_upterm_owner
+}
+_racy_upterm_hold
+_racy_upterm_stop 30 >"$_racy_upterm_state/stop-output" 2>&1 &
+_racy_upterm_pid=$!
+_track_test_pid "$_racy_upterm_pid"
+sleep 0.5
+_assert_file_missing "Upterm stop: does not run beside another operation" \
+  "$_racy_upterm_state/stopped"
+_lock_status=0
+kill -0 "$_racy_upterm_pid" 2>/dev/null || _lock_status=$?
+_assert_exit "Upterm stop: waits while the lock is held" 0 "$_lock_status"
+DS_STATE_DIR="$_racy_upterm_state" _upterm_release_operation_lock "$_racy_upterm_owner"
+_lock_status=0
+wait "$_racy_upterm_pid" || _lock_status=$?
+_assert_exit "Upterm stop: succeeds once the lock is free" 0 "$_lock_status"
+_assert_file_exists "Upterm stop: runs after the wait" "$_racy_upterm_state/stopped"
+_assert_file_content "Upterm stop: waiting is silent" "" "$_racy_upterm_state/stop-output"
+
+_racy_upterm_hold
+_lock_status=0
+_racy_upterm_output=$(_racy_upterm_stop 0 2>&1) || _lock_status=$?
+_assert_exit "Upterm stop: gives up when the wait is over" 1 "$_lock_status"
+_assert_contains "Upterm stop: giving up says why" \
+  "another Upterm start is still in progress" "$_racy_upterm_output"
+_assert_file_missing "Upterm stop: giving up changes nothing" "$_racy_upterm_state/stopped"
+# Two stops in one command: the first uses up a short wait, and the second one,
+# though allowed to wait long, gives up at once.
+_lock_status=0
+_racy_upterm_stop 1 >/dev/null 2>&1 || _lock_status=$?
+_lock_started=$SECONDS
+_racy_upterm_stop 30 >/dev/null 2>&1 || _lock_status="$_lock_status $?"
+_assert_eq "Upterm stop: later stops do not add up their waits" \
+  "1 1 0" "$_lock_status $((SECONDS - _lock_started >= 15))"
+# With its wait not used up yet, as in a process of its own.
+_UPTERM_STOP_DEADLINE=""
+_lock_status=0
+_lock_started=$SECONDS
+DS_UPTERM_TTL_EXPIRY_TOKEN=token DS_UPTERM_EXPECTED_TOKEN=token \
+  _racy_upterm_stop 30 >/dev/null 2>&1 || _lock_status=$?
+_assert_eq "Upterm stop: expiry keeps its own retry" \
+  "$_UPTERM_TTL_BUSY_EXIT 0" "$_lock_status $((SECONDS - _lock_started >= 15))"
+DS_STATE_DIR="$_racy_upterm_state" _upterm_release_operation_lock "$_racy_upterm_owner"
+_UPTERM_STOP_DEADLINE=$SECONDS
+_racy_upterm_stop 30 >/dev/null 2>&1
+_assert_eq "Upterm stop: a free lock ends the used-up wait" "" "$_UPTERM_STOP_DEADLINE"
+
+# A lock that cannot be created at all is not another start.
+_lock_status=0
+_racy_upterm_output=$(
+  # shellcheck disable=SC2329 # acquisition calls this failure double.
+  _mkdir_lock() { return 1; }
+  _racy_upterm_stop 0 2>&1
+) || _lock_status=$?
+_assert_exit "Upterm stop: a lock that cannot be created fails" 1 "$_lock_status"
+_assert_contains "Upterm stop: a lock that cannot be created is named" \
+  "cannot take the Upterm lifecycle lock" "$_racy_upterm_output"
+
 _lock_now=$(_epoch_seconds)
 _old_generation=$((_lock_now / 10 - 5))
 _old_locks=()
