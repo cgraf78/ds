@@ -59,6 +59,13 @@ if [[ "${args[0]:-}" == -u ]]; then
 fi
 mock_identity_prefix="12:1234567890"
 
+# A lone semicolon separates commands, and the first failure ends the list.
+for ((i = 0; i < ${#args[@]}; i++)); do
+    [[ "${args[i]}" == ";" ]] || continue
+    "$0" "${args[@]:0:i}" || exit
+    exec "$0" "${args[@]:i+1}"
+done
+
 if [[ "${args[0]:-}" == if-shell && "${args[2]:-}" != -t ]]; then
     [[ "${args[2]:-}" == "#{==:#{pid}:#{start_time},$mock_identity_prefix}" ]] || exit 1
 elif [[ "${args[0]:-}" == if-shell ]]; then
@@ -70,9 +77,9 @@ elif [[ "${args[0]:-}" == if-shell ]]; then
             # then decode only literal argv words in the synthetic command.
             # Attach and kill keep their raw guard in the command log.
             word_re="[a-zA-Z0-9_@.:+-]+|'[^']*'(\\\\''[^']*')*"
-            command_re="^($word_re)( ($word_re))*$"
+            command_re="^($word_re)( ($word_re|;))*$"
             [[ "$guarded" =~ $command_re ]] || exit 1
-            eval "set -- $guarded"
+            eval "set -- ${guarded// ; / \\; }"
             exec "$0" "$@"
             ;;
     esac

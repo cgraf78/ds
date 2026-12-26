@@ -199,6 +199,22 @@ else
   _fail "startup lock: a lock in use is not removed"
 fi
 
+# A lock folder of another user could be emptied or filled by that user. Only
+# root can make one, so take a folder that belongs to root already.
+if [[ $(id -u) -ne 0 && ! -O / && -d /usr ]]; then
+  _assert_exit "startup lock: a folder of another user is refused" 1 \
+    "$(
+      _acquire_startup_lock_with_attempts 1 /usr/startup.host >/dev/null 2>&1
+      echo "$?"
+    )"
+  _foreign_chmod=$(
+    # shellcheck disable=SC2329 # called by the function under test
+    chmod() { echo called; }
+    _acquire_startup_lock_with_attempts 1 /usr/startup.host 2>/dev/null
+  ) || true
+  _assert_eq "startup lock: the rights of that folder are left alone" "" "$_foreign_chmod"
+fi
+
 # Model the affected uutils race after the competing holder's mkdir won:
 # the plain command incorrectly returns success for the now-existing lock.
 _lock_mkdir_bin=$(_tmpdir)
