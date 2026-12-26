@@ -1310,6 +1310,36 @@ MOCK
   _assert_exit "host key: live PID ps failure is an unknown probe" \
     2 "$identity_failure_rc"
 
+  # A `ps` without -q, and a -q that knows nothing, leave the answer to -p.
+  lookup_dir=$(_tmpdir)
+  lookup_log="$lookup_dir/log"
+  cat >"$lookup_dir/ps" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$DS_TEST_PS_LOG"
+if [[ " $* " == *" -q "* ]]; then
+  [[ "$DS_TEST_PS_QUICK" == 1 ]] || exit 1
+fi
+printf '%s\n' 'Wed Jul  3 09:08:07 2024'
+MOCK
+  chmod +x "$lookup_dir/ps"
+  # lookup OSTYPE QUICK: sets lookup_forms to the forms of ps that ran.
+  lookup() {
+    : >"$lookup_log"
+    # shellcheck disable=SC2034 # The helper writes this caller-owned result.
+    lookup_identity=""
+    OSTYPE="$1" PATH="$lookup_dir:$PATH" DS_TEST_PS_LOG="$lookup_log" DS_TEST_PS_QUICK="$2" \
+      _upterm_process_identity 42 lookup_identity
+    _assert_eq "process lookup: $1, quick form $2: same identity" \
+      "$expected_bsd_identity" "$lookup_identity"
+    lookup_forms=$(sed 's/.* -\([qp]\) 42$/\1/' "$lookup_log" | tr -d '\n')
+  }
+  lookup linux-gnu 1
+  _assert_eq "process lookup: Linux reads the one process only" q "$lookup_forms"
+  lookup linux-musl 0
+  _assert_eq "process lookup: a ps without -q falls back" qp "$lookup_forms"
+  lookup darwin25 1
+  _assert_eq "process lookup: other systems use -p" p "$lookup_forms"
+
   supervisor_race_dir=$(_tmpdir)
   supervisor_race_child_file="$supervisor_race_dir/child"
   bash -c 'sleep 30 & printf "%s\n" "$!" >"$1"; wait' \
