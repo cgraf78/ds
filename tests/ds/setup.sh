@@ -39,7 +39,7 @@ printf 'dummy' >"$DS_UPTERM_PRIVATE_KEY"
 # shellcheck source=../../bin/ds
 . "$SCRIPT_DIR/../bin/ds"
 _epoch_seconds() {
-  printf '%s\n' "${MOCK_NOW:-1234567890}"
+  printf '%s\n' 1234567890
 }
 # Install and load the upterm share backend for sharing tests
 cp "$SCRIPT_DIR/../lib/plugins/share-upterm.sh" "$CONF_DIR/"
@@ -57,7 +57,7 @@ args=("$@")
 if [[ "${args[0]:-}" == -u ]]; then
     args=("${args[@]:1}")
 fi
-mock_identity_prefix="12:${MOCK_TMUX_START_TIME:-1234567890}"
+mock_identity_prefix="12:1234567890"
 
 if [[ "${args[0]:-}" == if-shell && "${args[2]:-}" != -t ]]; then
     [[ "${args[2]:-}" == "#{==:#{pid}:#{start_time},$mock_identity_prefix}" ]] || exit 1
@@ -85,7 +85,7 @@ mock_inventory() {
         printf '%s\n' "$MOCK_TMUX_SESSION_ROWS"
         return
     fi
-    marker="${MOCK_DS_STATUS_LABELS_MARKER:-}"
+    marker=""
     if [[ -n "${MOCK_DS_STATUS_LABELS_STATE_FILE:-}" &&
         -f "$MOCK_DS_STATUS_LABELS_STATE_FILE" ]]; then
         marker=$(<"$MOCK_DS_STATUS_LABELS_STATE_FILE")
@@ -155,7 +155,7 @@ case "${args[0]:-}" in
             if [[ "$_arg" == *'#{@ds_managed}'* || "$_arg" == *'#{@ds_shell}'* ]]; then
                 _opt_session_id="${MOCK_TMUX_SESSION_ID:-}"
                 [[ -n "$_opt_session_id" ]] || _opt_session_id='$1'
-                _opt_marker="${MOCK_DS_STATUS_LABELS_MARKER:-}"
+                _opt_marker=""
                 if [[ -n "${MOCK_DS_STATUS_LABELS_STATE_FILE:-}" &&
                     -f "$MOCK_DS_STATUS_LABELS_STATE_FILE" ]]; then
                     _opt_marker=$(<"$MOCK_DS_STATUS_LABELS_STATE_FILE")
@@ -189,7 +189,7 @@ case "${args[0]:-}" in
         fi
         _session_id="${MOCK_TMUX_SESSION_ID:-}"
         [[ -n "$_session_id" ]] || _session_id='$1'
-        _status_marker="${MOCK_DS_STATUS_LABELS_MARKER:-}"
+        _status_marker=""
         if [[ -n "${MOCK_DS_STATUS_LABELS_STATE_FILE:-}" &&
             -f "$MOCK_DS_STATUS_LABELS_STATE_FILE" ]]; then
             _status_marker=$(<"$MOCK_DS_STATUS_LABELS_STATE_FILE")
@@ -263,14 +263,6 @@ case "${args[0]:-}" in
         fi
         ;;
     display-message)
-        # Real tmux 3.6 answers display-message for `=session` targets with
-        # empty output and rc 0. Emulate only when asked: most fixtures
-        # predate the fix and rely on target-agnostic session-id answers.
-        if [[ "${MOCK_TMUX_36_DISPLAY_EMPTY:-0}" == "1" ]]; then
-            for _a in "${args[@]}"; do
-                [[ "$_a" == =* ]] && exit 0
-            done
-        fi
         if [[ "${args[*]}" == *'#{pid}:#{start_time}:#{session_id}'$'\t'* ]]; then
             _current="${MOCK_CURRENT_SESSION:-ds}"
             _row=$(mock_inventory_rows | tail -n 1)
@@ -287,10 +279,6 @@ case "${args[0]:-}" in
         for _a in "${args[@]}"; do
             if [[ "$_a" == '#{pid}:#{start_time}' ]]; then
                 printf '%s\n' "$mock_identity_prefix"
-                exit 0
-            fi
-            if [[ "$_a" == *'#{start_time}'* ]]; then
-                echo "${MOCK_TMUX_START_TIME:-1234567890}"
                 exit 0
             fi
             if [[ "$_a" == *'#{session_id}'* ]]; then
@@ -352,36 +340,6 @@ case "${args[0]:-}" in
                 else
                     echo "1"
                 fi
-            fi
-            exit 0
-        fi
-        if [[ " ${args[*]} " == *" @tmux-tools-resurrect-auto-restore"* ]]; then
-            echo "${MOCK_TMUX_TOOLS_AUTO_RESTORE:-}"
-            exit 0
-        fi
-        if [[ " ${args[*]} " == *" @continuum-restore-max-delay"* ]]; then
-            echo "${MOCK_CONTINUUM_RESTORE_MAX_DELAY:-}"
-            exit 0
-        fi
-        if [[ " ${args[*]} " == *" @continuum-restore"* ]]; then
-            echo "${MOCK_CONTINUUM_RESTORE:-}"
-            exit 0
-        fi
-        if [[ " ${args[*]} " == *" @resurrect-dir"* ]]; then
-            echo "${MOCK_RESURRECT_DIR:-}"
-            exit 0
-        fi
-        if [[ " ${args[*]} " == *" @ds_resurrect_restored_at"* ]]; then
-            if [[ -n "${MOCK_RESURRECT_MARKER_FILE:-}" &&
-                -f "$MOCK_RESURRECT_MARKER_FILE" ]]; then
-                cat "$MOCK_RESURRECT_MARKER_FILE"
-            fi
-            exit 0
-        fi
-        if [[ " ${args[*]} " == *" @ds_resurrect_restoring_at"* ]]; then
-            if [[ -n "${MOCK_RESURRECT_BEGIN_FILE:-}" &&
-                -f "$MOCK_RESURRECT_BEGIN_FILE" ]]; then
-                cat "$MOCK_RESURRECT_BEGIN_FILE"
             fi
             exit 0
         fi

@@ -16,10 +16,10 @@ counts and cleanup traps stay together. Each file is linted separately.
 | `config.sh` | Discovery, host lookup, examples and target resolution |
 | `share.sh` | Upterm sharing, host keys, locks and expiry |
 | `snapshots.sh` | Trust snapshots and process lifecycle, sourced by `share.sh` with its OpenSSH fixture |
-| `sessions.sh` | Session creation, attachment, restore, list and kill |
+| `sessions.sh` | Session creation, attachment, list and kill |
 | `cli-remote.sh` | CLI parsing, shell integration, interactive logins, Herdr and transports |
 | `install-ci.sh` | Installer contracts, workflow text and the shared Actions lock |
-| `robustness.sh` | Input edge cases, private tmux, performance and restore behavior |
+| `robustness.sh` | Input edge cases, private tmux and performance |
 
 ## Other suites
 

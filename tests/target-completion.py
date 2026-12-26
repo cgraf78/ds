@@ -553,14 +553,14 @@ class CompletionTest(FixtureCase):
                         shell,
                         [
                             "ds ini\tbash",
-                            "ds resu\tbegin",
+                            "ds resu\t",
                             "ds agent\tstat\t",
                             "ds agent-link path xy\t",
                         ],
                     ),
                     [
                         ["init", "bash"],
-                        ["resurrect", "begin"],
+                        ["resu"],
                         ["agent-link", "status"],
                         ["agent-link", "path", "xy"],
                     ],

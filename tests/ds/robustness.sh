@@ -1,7 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2317
 : "${_ds_test_dir:?Run bash tests/ds-test}"
-: "${_resurrect_guard:?Set by sessions.sh}"
 
 # ---------------------------------------------------------------------------
 # Tests: CLI robustness (unterminated config lines, session names, dup args)
@@ -93,37 +92,6 @@ _robust_out=$(HOME="$TEST_HOME" TMUX="" DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" de
 _assert_exit "dup args: single session plus host accepted" 0 "$_robust_rc"
 _assert_contains "dup args: single host dispatched" "SSH_HOST=definitely-not-configured-xyz" "$(cat "$REMOTE_LOG")"
 
-# Resurrect failures name the snapshot path instead of exiting silent.
-_robust_missing=$(_tmpdir)/no-such-snapshot
-_robust_rc=0
-_robust_out=$(_do_resurrect_save "$_robust_missing" 2>&1) || _robust_rc=$?
-_assert_exit "resurrect: save to missing file fails" 1 "$_robust_rc"
-_assert_contains "resurrect: save names the missing path" "$_robust_missing" "$_robust_out"
-_robust_rc=0
-_robust_out=$(_do_resurrect_restore "$_robust_missing" 2>&1) || _robust_rc=$?
-_assert_exit "resurrect: restore of missing file fails" 1 "$_robust_rc"
-_assert_contains "resurrect: restore names the missing path" "$_robust_missing" "$_robust_out"
-rm -f "$(_resurrect_dir)/last"
-_robust_rc=0
-_robust_out=$(_do_resurrect_restore "" 2>&1) || _robust_rc=$?
-_assert_exit "resurrect: restore with no last file fails" 1 "$_robust_rc"
-_assert_contains "resurrect: restore names the default path" "last" "$_robust_out"
-_robust_real=$(_tmpdir)/real.txt
-printf 'x\n' >"$_robust_real"
-_robust_link=$(_tmpdir)/link.txt
-ln -s "$_robust_real" "$_robust_link"
-_robust_rc=0
-_robust_out=$(_do_resurrect_save "$_robust_link" 2>&1) || _robust_rc=$?
-_assert_exit "resurrect: save through symlink fails" 1 "$_robust_rc"
-_assert_contains "resurrect: save names the symlink path" "$_robust_link" "$_robust_out"
-# shellcheck disable=SC2329  # _do_resurrect_save invokes this chmod shadow indirectly.
-chmod() { return 1; }
-_robust_rc=0
-_robust_out=$(_do_resurrect_save "$_robust_real" 2>&1) || _robust_rc=$?
-_assert_exit "resurrect: save with chmod failure fails" 1 "$_robust_rc"
-_assert_contains "resurrect: save names the unsecurable path" "$_robust_real" "$_robust_out"
-unset -f chmod
-
 # Live tmux proves the rejection happens before any server contact, and that a
 # valid name still creates an exactly-findable session. Isolated socket, no
 # user config, server killed afterwards.
@@ -202,41 +170,6 @@ _assert_contains "char: killall kills k3" "kill-session -t '\$3'" "$_char_killal
 export MOCK_TMUX_LS=""
 export MOCK_DS_MANAGED=""
 _assert_eq "char: killall empty message" "(no active ds sessions)" "$(_do_killall)"
-
-# Resurrect save: exact record bytes, mode, skips.
-_char_save_file=$(_tmpdir)/char-save.txt
-printf 'pane\ts1\t1\n' >"$_char_save_file"
-export MOCK_SESSIONS="s1 s2 s3"
-export MOCK_DS_MANAGED=" s1 s2"
-export MOCK_DS_SHELL_NAME="zsh"
-set +e
-_do_resurrect_save "$_char_save_file"
-_char_save_rc=$?
-set -e
-_assert_exit "char: save exit code" 0 "$_char_save_rc"
-_assert_eq "char: save exact records" \
-  $'pane\ts1\t1\nds-v1\ts1\tzsh\nds-v1\ts2\tzsh' "$(cat "$_char_save_file")"
-export MOCK_DS_SHELL_NAME="not a shell"
-printf 'pane\ts1\t1\n' >"$_char_save_file"
-_do_resurrect_save "$_char_save_file"
-_assert_eq "char: save skips invalid shells" \
-  $'pane\ts1\t1' "$(cat "$_char_save_file")"
-export MOCK_DS_SHELL_NAME="bash"
-
-# Resurrect restore: skips unknown sessions and malformed lines, exit code.
-printf 'ds-v1\tghost\tbash\nNOT-A-RECORD\nds-v1\tbad\thas\textra\n' >"$_char_save_file"
-export MOCK_SESSIONS="real"
-export MOCK_DS_MANAGED=""
-_reset_tmux_log
-set +e
-_do_resurrect_restore "$_char_save_file"
-_char_restore_rc=$?
-set -e
-_assert_exit "char: restore exit code" 0 "$_char_restore_rc"
-_assert_not_contains "char: restore skips unknown session" \
-  "DS_MANAGED" "$(_tmux_log)"
-_assert_contains "char: restore still marks server restore complete" \
-  "$_resurrect_guard set-option -g @ds_resurrect_restored_at 1234567890" "$(_tmux_log)"
 
 # _shell_name: output pins (DS_SHELL_NAME wins; SHELL basename; default).
 _assert_eq "char: shell-name honors DS_SHELL_NAME" "zsh" "$(DS_SHELL_NAME=zsh _shell_name)"
@@ -366,7 +299,7 @@ export PATH="$_char_ps_bin:$PATH"
   # shellcheck disable=SC2034 # Consumed dynamically by _do_session_prepare.
   SESSION="charnew" DS_SHARE_VIA=""
   _reset_tmux_log
-  _do_session_prepare 0 ""
+  _do_session_prepare ""
 )
 export PATH="$_char_old_path"
 _assert_eq "create path runs ps at most once per process" \
@@ -475,99 +408,6 @@ _assert_eq "option killall probes local options by session ID" \
   "$(grep '^tmux show-options ' <<<"$_opt_killall_log")"
 _assert_eq "option killall uses env fallback only without a local option" \
   "tmux show-environment -t \$2 DS_MANAGED" "$(grep '^tmux show-environment ' <<<"$_opt_killall_log")"
-
-# Save takes one inventory, then reads local options and checks each lifetime.
-_opt_save_file=$(_tmpdir)/opt-save.txt
-printf 'pane\ts1\t1\n' >"$_opt_save_file"
-unset MOCK_TMUX_LS
-export MOCK_SESSIONS="s1 s2 s3"
-export MOCK_DS_OPTION_MANAGED=" s1 s2 s3"
-export MOCK_DS_MANAGED=""
-export MOCK_DS_SHELL_NAME="zsh"
-_reset_tmux_log
-_do_resurrect_save "$_opt_save_file"
-_assert_eq "option save exact records" \
-  $'pane\ts1\t1\nds-v1\ts1\tzsh\nds-v1\ts2\tzsh\nds-v1\ts3\tzsh' "$(cat "$_opt_save_file")"
-_opt_save_log=$(_tmux_log)
-_assert_eq "option save takes one inventory" \
-  "1" "$(grep -c '^tmux -u list-sessions -F ' <<<"$_opt_save_log")"
-_assert_eq "option save reads local ownership and shell by session ID" \
-  "6" "$(grep -c '^tmux show-options -t \$[123] -qv @ds_' <<<"$_opt_save_log")"
-_assert_eq "option save rechecks the selected session IDs" \
-  "3" "$(grep -c '^tmux -u display-message -p -t \$[123] ' <<<"$_opt_save_log")"
-_assert_not_contains "option save does not need legacy env probes" "show-environment" "$_opt_save_log"
-
-# Mixed save falls back to env only when local options do not answer.
-printf 'pane\ts1\t1\n' >"$_opt_save_file"
-export MOCK_DS_OPTION_MANAGED=" s1"
-export MOCK_DS_MANAGED=" s2"
-_reset_tmux_log
-_do_resurrect_save "$_opt_save_file"
-_assert_eq "mixed save exact records" \
-  $'pane\ts1\t1\nds-v1\ts1\tzsh\nds-v1\ts2\tzsh' "$(cat "$_opt_save_file")"
-_assert_eq "mixed save probes the env by ID only for missing local options" \
-  $'tmux show-environment -t $2 DS_MANAGED\ntmux show-environment -t $2 DS_SHELL_NAME\ntmux show-environment -t $3 DS_MANAGED' \
-  "$(grep '^tmux show-environment ' <<<"$(_tmux_log)")"
-export MOCK_DS_SHELL_NAME="bash"
-
-echo ""
-echo "=== Resurrect restore batching ==="
-
-# Restore publishes a valid marker under real tmux 3.6 display-message
-# semantics (`=session` targets answer empty with rc 0): session identity
-# now comes from the batched query instead.
-export MOCK_TMUX_36_DISPLAY_EMPTY=1
-export MOCK_TMUX_SESSION_ID="\$7"
-_opt_f1_file=$(_tmpdir)/opt-f1.txt
-printf 'ds-v1\tf1sess\tbash\n' >"$_opt_f1_file"
-export MOCK_SESSIONS="f1sess"
-export MOCK_DS_MANAGED=""
-export MOCK_DS_OPTION_MANAGED=""
-_reset_tmux_log
-_do_resurrect_restore "$_opt_f1_file"
-_assert_contains "restore publishes valid marker under tmux 3.6 display-message" \
-  "tmux set-option -t \$7 @ds_status_labels_version 1:\$7" "$(_tmux_log)"
-unset MOCK_TMUX_36_DISPLAY_EMPTY MOCK_TMUX_SESSION_ID
-
-# Records already reconciled for the recorded shell are skipped after a local
-# shell check. Unknown names never result in a tmux lookup or edit.
-export MOCK_TMUX_SESSION_ROWS=$'sk1\t$3\t1:$3\nsk2\t$4\t1:$4'
-export MOCK_DS_SHELL_NAME="bash"
-export MOCK_SESSIONS="sk1 sk2"
-export MOCK_DS_MANAGED=""
-export MOCK_DS_OPTION_MANAGED=" sk1 sk2"
-_opt_skip_file=$(_tmpdir)/opt-skip.txt
-printf 'ds-v1\tsk1\tbash\nds-v1\tsk2\tbash\nds-v1\tghost\tbash\n' \
-  >"$_opt_skip_file"
-_reset_tmux_log
-_do_resurrect_restore "$_opt_skip_file"
-_opt_skip_log=$(_tmux_log)
-_assert_eq "restore skip takes one inventory" \
-  "1" "$(grep -c '^tmux -u list-sessions -F ' <<<"$_opt_skip_log")"
-_assert_not_contains "restore skip reconciles nothing" \
-  "set-environment" "$_opt_skip_log"
-_assert_eq "restore skip reads local shell for matched IDs only" \
-  $'tmux show-options -t $3 -qv @ds_shell\ntmux show-options -t $4 -qv @ds_shell' \
-  "$(grep '^tmux show-options ' <<<"$_opt_skip_log")"
-_assert_contains "restore skip still marks server restore complete" \
-  "$_resurrect_guard set-option -g @ds_resurrect_restored_at 1234567890" "$_opt_skip_log"
-unset MOCK_TMUX_SESSION_ROWS
-
-# A record whose shell differs from the session's is reconciled, not skipped.
-export MOCK_TMUX_SESSION_ID="\$3"
-export MOCK_DS_STATUS_LABELS_MARKER="1:\$3"
-export MOCK_DS_SHELL_NAME="bash"
-export MOCK_SESSIONS="sk1"
-export MOCK_DS_MANAGED=""
-export MOCK_DS_OPTION_MANAGED=" sk1"
-_opt_shell_file=$(_tmpdir)/opt-shell.txt
-printf 'ds-v1\tsk1\tzsh\n' >"$_opt_shell_file"
-_reset_tmux_log
-_do_resurrect_restore "$_opt_shell_file"
-_assert_contains "restore shell mismatch reconciles" \
-  "tmux set-environment -t \$3 DS_SHELL_NAME zsh" "$(_tmux_log)"
-unset MOCK_DS_STATUS_LABELS_MARKER MOCK_TMUX_SESSION_ID
-export MOCK_DS_SHELL_NAME="bash"
 
 # Restore connect.conf
 cat >"$CONF_DIR/connect.conf" <<'EOF'

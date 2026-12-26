@@ -91,7 +91,7 @@ literals in brackets and quote the address, for example
 
 `HOST:` also means a host with no named session. Use it to attach to
 a host alias named `init`, `resurrect`, or `agent-link` without invoking that
-command.
+command. (`resurrect` is a retired tmux hook that does nothing.)
 Choose one operation per invocation.
 
 This replaces the old host marker and bare local session syntax. Update
@@ -115,7 +115,7 @@ has an empty name, type `--target ''`. Attaching to a native session does not
 add `ds` status settings.
 
 `--killall` only kills sessions with a session-local `ds` ownership marker
-(including restored or legacy managed sessions). Listing and targeting use
+(including legacy managed sessions). Listing and targeting use
 one tmux server at a time, normally the current socket inside tmux and the
 default socket outside. They do not scan other sockets.
 
@@ -199,7 +199,7 @@ Stock Herdr cannot move an attached client between named sessions from a
 pane. Detach, then run `ds :NAME` from the outer shell. For an SSH or ET
 connection that exits on detach, reconnect with `ds --mux herdr HOST:NAME`.
 
-`ds init` serves both, and `ds resurrect` is a tmux hook.
+`ds init` serves both.
 
 Remote `-l`, `-k`, `--killall`, and `--no-attach` run the peer's `ds` directly
 over SSH by default. This keeps a later login from picking up a management
@@ -428,43 +428,6 @@ own agent handling; start Herdr sessions with `ds --mux herdr`. A process that
 captured a direct socket before this (an older pane, an SSH ControlMaster) keeps
 it until it restarts. An already running Herdr server adopts the link after a
 restart, or after pointing its session's `herdr.sock.agent` at the link once.
-
-## Tmux Resurrect Integration
-
-`ds` can preserve managed-session identity inside a tmux-resurrect snapshot.
-This retains the managed-only scope of `ds --killall` and restores the selected
-login shell for future windows. Native sessions do not need these records to
-appear in listing or completion.
-
-Configure tmux-resurrect to call the integration around its normal save and
-restore flow:
-
-```tmux
-set -g @resurrect-hook-post-save-layout 'ds resurrect save'
-set -g @resurrect-hook-pre-restore-all 'ds resurrect begin'
-set -g @resurrect-hook-post-restore-all 'ds resurrect restore'
-```
-
-The save hook appends versioned `ds` metadata to the exact resurrect snapshot
-path supplied by the plugin and restricts that file to mode `0600`. The restore
-hook ignores unknown versions and sessions that were not restored. The begin
-hook distinguishes a restore that is rebuilding a large environment from one
-that continuum suppressed. When tmux-continuum starts a new server, `ds` waits
-for these hooks before creating another session, preventing the delayed
-restore from merging with it. Warm attaches retain the normal single-query path.
-
-These hooks do not change tmux-resurrect's process policy. Choose any process
-allowlist separately in tmux configuration.
-
-When the [tmux-tools](https://github.com/cgraf78/tmux-tools) default-server
-coordinator disables continuum's native restore to keep additional tmux sockets
-isolated, it publishes
-`@tmux-tools-resurrect-auto-restore` as `on`. `ds` then uses the same startup
-wait and halt-file behavior for that coordinator. This tmux option is the
-entire integration boundary: `ds` never invokes tmux-tools and does not require
-its executable to be installed. Keeping the signal provider-owned lets other
-consumers coordinate with the same restore lifecycle without adding a reverse
-dependency from DS back to the coordinator.
 
 ## Session Naming
 

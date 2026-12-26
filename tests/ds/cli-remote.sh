@@ -1,7 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2317
 : "${_ds_test_dir:?Run bash tests/ds-test}"
-: "${_resurrect_guard:?Set by sessions.sh}"
 
 # ---------------------------------------------------------------------------
 # Tests: Usage
@@ -17,8 +16,7 @@ _assert_contains "usage shows -l" "-l" "$result"
 _assert_contains "usage shows -k" "-k" "$result"
 _assert_contains "usage shows --share" "--share" "$result"
 _assert_contains "usage shows --unshare" "--unshare" "$result"
-_assert_contains "usage shows resurrect integration" "resurrect save FILE" "$result"
-_assert_contains "usage shows resurrect begin hook" "resurrect begin" "$result"
+_assert_not_contains "usage hides the retired resurrect word" "resurrect" "$result"
 _assert_not_contains "usage has no profiles left" "profile" "$result"
 
 # ---------------------------------------------------------------------------
@@ -52,41 +50,6 @@ _assert_contains "ds -h: shows usage" "HOST[:SESSION]" "$result"
 # Invalid flag → error + usage
 result=$("$SCRIPT_DIR/../bin/ds" --invalid 2>&1 || true)
 _assert_contains "ds --invalid: shows usage" "HOST[:SESSION]" "$result"
-
-_cli_resurrect_file=$(_tmpdir)/resurrect.txt
-printf 'pane\tds\t1\n' >"$_cli_resurrect_file"
-export MOCK_SESSIONS="ds"
-export MOCK_DS_MANAGED=" ds"
-export MOCK_DS_SHELL_NAME="bash"
-"$SCRIPT_DIR/../bin/ds" resurrect save "$_cli_resurrect_file"
-_assert_contains "ds resurrect save: appends metadata" $'ds-v1\tds\tbash' \
-  "$(cat "$_cli_resurrect_file")"
-_reset_tmux_log
-"$SCRIPT_DIR/../bin/ds" resurrect restore "$_cli_resurrect_file"
-_assert_contains "ds resurrect restore: restores metadata" \
-  "tmux set-environment -t \$1 DS_MANAGED 1" "$(_tmux_log)"
-_reset_tmux_log
-"$SCRIPT_DIR/../bin/ds" resurrect begin
-_assert_contains "ds resurrect begin: publishes lifecycle marker" \
-  "$_resurrect_guard set-option -g @ds_resurrect_restoring_at 1234567890" "$(_tmux_log)"
-result=$("$SCRIPT_DIR/../bin/ds" resurrect save 2>&1 || true)
-_assert_contains "ds resurrect save: requires a snapshot" \
-  "requires a snapshot file" "$result"
-result=$("$SCRIPT_DIR/../bin/ds" resurrect restore one two 2>&1 || true)
-_assert_contains "ds resurrect restore: rejects extra arguments" \
-  "takes at most one snapshot file" "$result"
-_cli_option_path_dir=$(_tmpdir)
-printf 'ds-v1\tds\tbash\n' >"$_cli_option_path_dir/@snapshot"
-_reset_tmux_log
-(
-  cd "$_cli_option_path_dir"
-  "$SCRIPT_DIR/../bin/ds" resurrect restore '@snapshot'
-)
-_assert_contains "ds resurrect restore: consumes @-prefixed file literally" \
-  "tmux set-environment -t \$1 DS_MANAGED 1" "$(_tmux_log)"
-export MOCK_SESSIONS=""
-export MOCK_DS_MANAGED=""
-unset MOCK_DS_SHELL_NAME
 
 # -l with no sessions
 result=$("$SCRIPT_DIR/../bin/ds" -l 2>&1)
@@ -765,10 +728,6 @@ bash_completion_output=$(
 )
 _assert_contains "ds init bash: dynamic host completion honors XDG_CONFIG_HOME" \
   "workhost" "$bash_completion_output"
-# A snapshot name with a space proves file completion keeps one candidate
-# per path instead of word-splitting it.
-completion_snapshot_dir=$(_tmpdir)
-: >"$completion_snapshot_dir/snap shot.txt"
 bash_completion_output=$(
   HOME="$bash_completion_home" XDG_CONFIG_HOME="$bash_completion_xdg" \
     PATH="$MOCK_BIN:$PATH" bash -c '
@@ -781,32 +740,14 @@ bash_completion_output=$(
       source "$1"
       _complete ds ""
       printf "top:%s\n" "${COMPREPLY[@]}"
-      _complete ds resurrect ""
-      printf "sub:%s\n" "${COMPREPLY[@]}"
-      _complete ds resurrect save "$2/snap"
-      printf "save:%s:%s\n" "${#COMPREPLY[@]}" "${COMPREPLY[@]}"
-      _complete ds resurrect restore "$2/snap"
-      printf "restore:%s:%s\n" "${#COMPREPLY[@]}" "${COMPREPLY[@]}"
-      _complete ds resurrect begin ""
-      printf "begin:%s\n" "${#COMPREPLY[@]}"
-      _complete ds resurrect save "$2/snap shot.txt" ""
-      printf "after-save:%s\n" "${#COMPREPLY[@]}"
       _complete ds -k :save ""
       printf "after-address:%s\n" "${COMPREPLY[@]}"
-    ' bash "$bash_init_file" "$completion_snapshot_dir"
+    ' bash "$bash_init_file"
 )
-_assert_contains "ds init bash: completes the resurrect command" \
-  "top:resurrect" "$bash_completion_output"
-_assert_contains "ds init bash: completes resurrect subcommands" \
-  $'sub:save\nsub:begin\nsub:restore' "$bash_completion_output"
-_assert_contains "ds init bash: resurrect save completes one snapshot path" \
-  "save:1:$completion_snapshot_dir/snap shot.txt" "$bash_completion_output"
-_assert_contains "ds init bash: resurrect restore completes one snapshot path" \
-  "restore:1:$completion_snapshot_dir/snap shot.txt" "$bash_completion_output"
-_assert_contains "ds init bash: resurrect begin completes nothing" \
-  $'\nbegin:0\n' "$bash_completion_output"
-_assert_contains "ds init bash: resurrect save offers nothing after its path" \
-  $'\nafter-save:0\n' "$bash_completion_output"
+_assert_contains "ds init bash: completes the hook commands" \
+  $'top:init\ntop:agent-link' "$bash_completion_output"
+_assert_not_contains "ds init bash: hides the retired resurrect word" \
+  "resurrect" "$bash_completion_output"
 _assert_contains "ds init bash: options can follow the local session named save" \
   "after-address:--mux" "$bash_completion_output"
 
@@ -918,35 +859,12 @@ EOF
         done
         print -r -- "$@"
       }
-      _files() {
-        print -r -- FILES
-      }
       words=(ds workh)
       CURRENT=2
       _ds
       print -r -- --
       words=(ds "")
       CURRENT=2
-      _ds
-      print -r -- sub:
-      words=(ds resurrect "")
-      CURRENT=3
-      _ds
-      print -r -- save:
-      words=(ds resurrect save "")
-      CURRENT=4
-      _ds
-      print -r -- restore:
-      words=(ds resurrect restore "")
-      CURRENT=4
-      _ds
-      print -r -- begin:
-      words=(ds resurrect begin "")
-      CURRENT=4
-      _ds
-      print -r -- after-save:
-      words=(ds resurrect save snap "")
-      CURRENT=5
       _ds
       print -r -- session-save:
       words=(ds -k :save "")
@@ -958,18 +876,10 @@ EOF
     "workhost" "$zsh_completion_output"
   _assert_not_contains "ds init zsh: wildcard host patterns are not completed" \
     "dev*" "$zsh_completion_output"
-  _assert_contains "ds init zsh: completes the resurrect command" \
+  _assert_contains "ds init zsh: completes the hook commands" \
+    "init" "$zsh_completion_output"
+  _assert_not_contains "ds init zsh: hides the retired resurrect word" \
     "resurrect" "$zsh_completion_output"
-  _assert_contains "ds init zsh: completes resurrect subcommands" \
-    $'sub:\nsave begin restore\nsave:' "$zsh_completion_output"
-  _assert_contains "ds init zsh: resurrect save completes files" \
-    $'save:\nFILES\nrestore:' "$zsh_completion_output"
-  _assert_contains "ds init zsh: resurrect restore completes files" \
-    $'restore:\nFILES\nbegin:' "$zsh_completion_output"
-  _assert_contains "ds init zsh: resurrect begin completes nothing" \
-    $'begin:\nafter-save:' "$zsh_completion_output"
-  _assert_contains "ds init zsh: resurrect save offers nothing after its path" \
-    $'after-save:\nsession-save:' "$zsh_completion_output"
   _assert_contains "ds init zsh: options can follow the local session named save" \
     $'session-save:\n--mux' "$zsh_completion_output"
 else
@@ -1277,7 +1187,7 @@ _assert_exit "Herdr local: invalid session name exits before launching" 1 "$herd
 _assert_eq "Herdr local: no native command on an invalid name" '' "$(cat "$herdr_log")"
 
 for herdr_op in '--killall' '--no-attach' '--share' '--unshare' \
-  '--share-via upterm' 'resurrect begin'; do
+  '--share-via upterm'; do
   read -r -a herdr_args <<<"$herdr_op"
   _run_herdr_ds "$ds_cli" --mux herdr "${herdr_args[@]}"
   _assert_exit "Herdr local: explicit Herdr rejects $herdr_op" 1 "$herdr_rc"
@@ -2466,6 +2376,18 @@ _assert_contains "ssh navigation: stdin reaches SSH unchanged" \
 
 echo ""
 echo "=== Edge cases ==="
+
+# A tmux server from before the removal calls these until it ends. As a host,
+# the word would open a connection.
+_reset_tmux_log
+: >"$REMOTE_LOG"
+for _retired in "save $HOME/snapshot" begin restore "restore $HOME/snapshot" ""; do
+  _retired_status=0
+  # shellcheck disable=SC2086 # The words are separate arguments.
+  result=$(DS_SOURCED="" "$SCRIPT_DIR/../bin/ds" resurrect $_retired 2>&1) || _retired_status=$?
+  _assert_eq "ds resurrect ${_retired%% *}: does nothing and succeeds" "0:" "$_retired_status:$result"
+done
+_assert_eq "ds resurrect: asks no tmux and no other host" "" "$(_tmux_log)$(cat "$REMOTE_LOG")"
 
 cat >"$CONF_DIR/connect.conf" <<'EOF'
 # This is a comment

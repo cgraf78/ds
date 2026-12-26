@@ -99,217 +99,37 @@ _assert_eq "tmux command quoting preserves spaces and quotes" \
 echo ""
 echo "=== Session attachment ==="
 
-_resurrect_guard="tmux if-shell -F #{==:$_DS_TMUX_GENERATION_FORMAT,12:1234567890}"
-
-# tmux-resurrect preserves layouts but not ds's session-local environment.
-# The integration rows travel inside the exact resurrect snapshot so metadata
-# cannot drift away from the layout it describes.
-_resurrect_file=$(_tmpdir)/resurrect.txt
-printf 'pane\tds\t1\n' >"$_resurrect_file"
-export MOCK_SESSIONS="ds native"
-export MOCK_DS_MANAGED=" ds"
-export MOCK_DS_SHELL_NAME="bash"
-set +e
-_do_resurrect_save "$_resurrect_file"
-_resurrect_save_rc=$?
-set -e
-_assert_exit "resurrect metadata: save succeeds" 0 "$_resurrect_save_rc"
-_assert_contains "resurrect metadata: appends managed session identity" \
-  $'ds-v1\tds\tbash' "$(cat "$_resurrect_file")"
-_assert_not_contains "resurrect metadata: omits native tmux sessions" \
-  $'ds-v1\tnative\t' "$(cat "$_resurrect_file")"
-_resurrect_mode=$(stat -c '%a' "$_resurrect_file" 2>/dev/null ||
-  stat -f '%Lp' "$_resurrect_file" 2>/dev/null || true)
-_assert_eq "resurrect metadata: protects snapshot contents" "600" "$_resurrect_mode"
-
 export MOCK_DS_SHELL_UNSET=1
 if _session_shell_name ds >/dev/null; then
-  _fail "resurrect metadata: rejects tmux unset-environment sentinel"
+  _fail "session shell: rejects tmux unset-environment sentinel"
 else
-  _pass "resurrect metadata: rejects tmux unset-environment sentinel"
+  _pass "session shell: rejects tmux unset-environment sentinel"
 fi
 unset MOCK_DS_SHELL_UNSET
 
-_resurrect_dash_dir=$(_tmpdir)
-printf 'pane\tds\t1\n' >"$_resurrect_dash_dir/--reference=other"
-(
-  cd "$_resurrect_dash_dir"
-  _do_resurrect_save '--reference=other'
-)
-_assert_contains "resurrect metadata: option-looking paths stay files" \
-  $'ds-v1\tds\tbash' "$(cat "$_resurrect_dash_dir/--reference=other")"
-
-_reset_tmux_log
-printf 'pane\trestored-ds\t1\nds-v1\trestored-ds\tbash\n' >"$_resurrect_file"
-export MOCK_SESSIONS="restored-ds"
-export MOCK_DS_MANAGED=""
-set +e
-_do_resurrect_restore "$_resurrect_file"
-_resurrect_restore_rc=$?
-set -e
-_assert_exit "resurrect metadata: restore succeeds" 0 "$_resurrect_restore_rc"
-_resurrect_restore_log=$(_tmux_log)
-_assert_contains "resurrect metadata: restores ds ownership" \
-  "tmux set-environment -t \$1 DS_MANAGED 1" \
-  "$_resurrect_restore_log"
-_assert_contains "resurrect metadata: restores selected shell" \
-  "tmux set-environment -t \$1 DS_SHELL_NAME bash" \
-  "$_resurrect_restore_log"
-_assert_contains "resurrect metadata: restores login-shell default" \
-  "tmux set-option -t \$1 default-command exec $(command -v bash) -l" \
-  "$_resurrect_restore_log"
-_assert_contains "resurrect metadata: marks this server restore complete" \
-  "$_resurrect_guard set-option -g @ds_resurrect_restored_at 1234567890" \
-  "$_resurrect_restore_log"
-_reset_tmux_log
-_do_resurrect_begin
-_assert_contains "resurrect metadata: marks this server restore in progress" \
-  "$_resurrect_guard set-option -g @ds_resurrect_restoring_at 1234567890" "$(_tmux_log)"
-
-_resurrect_wait_dir=$(_tmpdir)
-_resurrect_wait_marker=$(_tmpdir)/marker
-touch "$_resurrect_wait_dir/last"
-export MOCK_CONTINUUM_RESTORE=on
-export MOCK_RESURRECT_DIR="$_resurrect_wait_dir"
-export MOCK_RESURRECT_MARKER_FILE="$_resurrect_wait_marker"
-if _resurrect_restore_expected; then
-  _pass "resurrect wait: detects a pending saved environment"
-else
-  _fail "resurrect wait: detects a pending saved environment"
-fi
-export MOCK_CONTINUUM_RESTORE=off
-# The coordinator publishes provider-owned state through tmux. DS consumes that
-# narrow protocol without needing to know how the coordinator is installed or
-# invoking any tmux-tools command itself.
-export MOCK_TMUX_TOOLS_AUTO_RESTORE=on
-_reset_tmux_log
-if _resurrect_restore_expected; then
-  _pass "resurrect wait: accepts provider-owned restore ownership"
-else
-  _fail "resurrect wait: accepts provider-owned restore ownership"
-fi
-_provider_restore_log=$(_tmux_log)
-_assert_contains "resurrect wait: reads the provider-owned restore signal" \
-  "tmux show-options -gqv @tmux-tools-resurrect-auto-restore" \
-  "$_provider_restore_log"
-touch "$HOME/tmux_no_auto_restore"
-if _resurrect_restore_expected; then
-  _fail "resurrect wait: provider ownership still honors the halt file"
-else
-  _pass "resurrect wait: provider ownership still honors the halt file"
-fi
-rm "$HOME/tmux_no_auto_restore" "$_resurrect_wait_dir/last"
-if _resurrect_restore_expected; then
-  _fail "resurrect wait: provider ownership still requires a snapshot"
-else
-  _pass "resurrect wait: provider ownership still requires a snapshot"
-fi
-touch "$_resurrect_wait_dir/last"
-export MOCK_CONTINUUM_RESTORE=on
-unset MOCK_TMUX_TOOLS_AUTO_RESTORE
-(
-  sleep 0.2
-  printf '1234567890\n' >"$_resurrect_wait_marker"
-) &
-_resurrect_marker_writer=$!
-if _wait_for_resurrect_restore 1234567890; then
-  _pass "resurrect wait: completes when this server is restored"
-else
-  _fail "resurrect wait: completes when this server is restored"
-fi
-wait "$_resurrect_marker_writer"
-rm "$_resurrect_wait_marker"
-
-# The first list-sessions call cannot connect on a true cold start. Creating
-# the bootstrap starts tmux; ds must then detect continuum and wait for the
-# restore hooks before setting the session up.
+# The first list-sessions call cannot connect on a true cold start: creating
+# the session starts tmux. Nothing may come between that and the setup, because
+# a login waits for it.
 _cold_server_file=$(_tmpdir)/server
-_resurrect_begin_marker=$(_tmpdir)/begin
 export MOCK_TMUX_SERVER_FILE="$_cold_server_file"
-export MOCK_RESURRECT_BEGIN_FILE="$_resurrect_begin_marker"
 SESSION="cold"
 DS_NO_ATTACH=1
 _reset_tmux_log
-(
-  while [[ ! -f "$_cold_server_file" ]]; do sleep 0.01; done
-  sleep 0.1
-  printf '1234567890\n' >"$_resurrect_begin_marker"
-  sleep 0.1
-  printf '1234567890\n' >"$_resurrect_wait_marker"
-) &
-_cold_restore_writer=$!
 _do_session
-wait "$_cold_restore_writer"
-_cold_log=$(_tmux_log)
-_cold_create_line=$(awk '/new-session -d -s cold/ { print NR; exit }' \
-  <<<"$_cold_log")
-_cold_wait_line=$(awk '/@ds_resurrect_restored_at/ { print NR; exit }' \
-  <<<"$_cold_log")
-if [[ -n "$_cold_create_line" && -n "$_cold_wait_line" &&
-  "$_cold_create_line" -lt "$_cold_wait_line" ]]; then
-  _pass "resurrect wait: cold bootstrap waits after starting tmux"
-else
-  _fail "resurrect wait: cold bootstrap waits after starting tmux"
-fi
-rm "$_cold_server_file" "$_resurrect_begin_marker" "$_resurrect_wait_marker"
+_assert_eq "startup lock: a cold start sets the new session up at once" \
+  "tmux set-environment" \
+  "$(awk 'seen && /set-|show-|display-/ { print $1, $2; exit } /new-session -d -s cold/ { seen = 1 }' \
+    <<<"$(_tmux_log)")"
+_assert_contains "startup lock: a cold start marks its session" \
+  "@ds_managed 1" "$(_tmux_log)"
+rm "$_cold_server_file"
 unset MOCK_TMUX_SERVER_FILE
-# shellcheck disable=SC2034  # sourced helpers read this global dynamically.
-DS_NO_ATTACH=0
 
-_resurrect_begin_marker=$(_tmpdir)/begin
-export MOCK_RESURRECT_BEGIN_FILE="$_resurrect_begin_marker"
-(
-  sleep 0.1
-  printf '1234567890\n' >"$_resurrect_begin_marker"
-  sleep 0.2
-  printf '1234567890\n' >"$_resurrect_wait_marker"
-) &
-_resurrect_lifecycle_writer=$!
-if _wait_for_resurrect_restore 1234567890 10 10; then
-  _pass "resurrect wait: waits from begin through completion"
-else
-  _fail "resurrect wait: waits from begin through completion"
-fi
-wait "$_resurrect_lifecycle_writer"
-rm "$_resurrect_begin_marker" "$_resurrect_wait_marker"
-if _wait_for_resurrect_restore 1234567890 1 1; then
-  _fail "resurrect wait: no begin marker times out"
-else
-  _pass "resurrect wait: no begin marker times out"
-fi
-export MOCK_TMUX_START_TIME=1234567800
-if _resurrect_restore_expected; then
-  _fail "resurrect wait: skips warm servers with saved snapshots"
-else
-  _pass "resurrect wait: skips warm servers with saved snapshots"
-fi
-unset MOCK_TMUX_START_TIME
-rm "$_resurrect_wait_dir/last"
-if _resurrect_restore_expected; then
-  _fail "resurrect wait: skips servers without a saved environment"
-else
-  _pass "resurrect wait: skips servers without a saved environment"
-fi
-touch "$_resurrect_wait_dir/last" "$HOME/tmux_no_auto_restore"
-if _resurrect_restore_expected; then
-  _fail "resurrect wait: honors continuum halt file"
-else
-  _pass "resurrect wait: honors continuum halt file"
-fi
-rm "$HOME/tmux_no_auto_restore"
-
-# A concurrent cold-start caller sees the first caller's placeholder. It must
-# wait for the current server restore before creating its own session.
-printf '1234567890\n' >"$_resurrect_wait_marker"
 export MOCK_TMUX_SESSION_ROWS=$'other\t$9\t1:$9'
 export MOCK_SESSIONS="other"
 SESSION="dev"
-DS_NO_ATTACH=1
 _runtime_dir=$(_tmpdir)
 export XDG_RUNTIME_DIR="$_runtime_dir"
-_reset_tmux_log
-_do_session
-_concurrent_log=$(_tmux_log)
 _reset_tmux_log
 DS_NO_ATTACH=0 _do_session_with_startup_lock "$_runtime_dir/no-folder/created"
 _assert_contains "startup lock: a session that cannot be noted is attached at once" \
@@ -331,18 +151,18 @@ if [[ -w /dev/full ]]; then
     _fail "startup lock: a full disk leaves no note"
   fi
 fi
-_lock_base=$(_resurrect_startup_lock_base)
-if [[ "$_lock_base" == "$_runtime_dir/ds/resurrect-startup."?* ]]; then
-  _pass "resurrect wait: the reboot-scoped lock has a hostname suffix"
+_lock_base=$(_startup_lock_base)
+if [[ "$_lock_base" == "$_runtime_dir/ds/startup."?* ]]; then
+  _pass "startup lock: the reboot-scoped lock has a hostname suffix"
 else
-  _fail "resurrect wait: the reboot-scoped lock has a hostname suffix"
+  _fail "startup lock: the reboot-scoped lock has a hostname suffix"
 fi
 # A runtime folder that ds cannot use must not keep it from creating a session.
 _lock_tmp=$(_tmpdir)
 _lock_base_for() {
-  TMPDIR="$_lock_tmp" XDG_RUNTIME_DIR="$1" _resurrect_startup_lock_base
+  TMPDIR="$_lock_tmp" XDG_RUNTIME_DIR="$1" _startup_lock_base
 }
-_lock_fallback="$_lock_tmp/ds-$(id -u)/resurrect-startup."
+_lock_fallback="$_lock_tmp/ds-$(id -u)/startup."
 # Root can write everywhere, and owns /tmp, which others can write to as well.
 # It must not create a folder that belongs to somebody else.
 if [[ $(id -u) -ne 0 ]]; then
@@ -352,31 +172,31 @@ if [[ $(id -u) -ne 0 ]]; then
   _assert_contains "startup lock: a read-only runtime folder is not used" "$_lock_fallback" \
     "$(_lock_base_for "$_lock_tmp/read-only")"
   _assert_contains "startup lock: a missing runtime folder is created" \
-    "$_lock_tmp/new/ds/resurrect-startup." "$(_lock_base_for "$_lock_tmp/new")"
+    "$_lock_tmp/new/ds/startup." "$(_lock_base_for "$_lock_tmp/new")"
   _assert_contains "startup lock: one that cannot be created is not used" "$_lock_fallback" \
     "$(_lock_base_for "$_lock_tmp/read-only/gone")"
 fi
-IFS=$'\t' read -r -a _lock_paths < <(_resurrect_startup_lock_paths)
+IFS=$'\t' read -r -a _lock_paths < <(_startup_lock_paths)
 _lock_current=${_lock_paths[0]}
 _lock_found=0
 for _lock_path in "${_lock_paths[@]}"; do
   [[ -d "$_lock_path" ]] && _lock_found=1
 done
 if [[ "$_lock_found" == "0" ]]; then
-  _pass "resurrect wait: startup coordinator is always released"
+  _pass "startup lock: it is always released"
 else
-  _fail "resurrect wait: startup coordinator is always released"
+  _fail "startup lock: it is always released"
 fi
 mkdir -p "${_lock_base%/*}" "$_lock_current"
-if _acquire_resurrect_startup_lock_with_attempts 1 >/dev/null 2>&1; then
-  _fail "resurrect wait: active generation fails closed"
+if _acquire_startup_lock_with_attempts 1 >/dev/null 2>&1; then
+  _fail "startup lock: a lock in use is not taken"
 else
-  _pass "resurrect wait: active generation fails closed"
+  _pass "startup lock: a lock in use is not taken"
 fi
 if [[ -d "$_lock_current" ]]; then
-  _pass "resurrect wait: active generation is not removed"
+  _pass "startup lock: a lock in use is not removed"
 else
-  _fail "resurrect wait: active generation is not removed"
+  _fail "startup lock: a lock in use is not removed"
 fi
 
 # Model the affected uutils race after the competing holder's mkdir won:
@@ -394,8 +214,8 @@ chmod +x "$_lock_mkdir_bin/mkdir"
 _racy_lock_status=0
 PATH="$_lock_mkdir_bin:$PATH" DS_TEST_BUSY_LOCK="$_lock_current" \
   DS_TEST_NATIVE_MKDIR="$_lock_mkdir_native" \
-  _acquire_resurrect_startup_lock_with_attempts 1 >/dev/null 2>&1 || _racy_lock_status=$?
-_assert_exit "resurrect wait: duplicate mkdir success cannot acquire a live coordinator" \
+  _acquire_startup_lock_with_attempts 1 >/dev/null 2>&1 || _racy_lock_status=$?
+_assert_exit "startup lock: duplicate mkdir success cannot take a lock in use" \
   1 "$_racy_lock_status"
 _racy_extra_locks=0
 for _lock_path in "${_lock_paths[@]:1}"; do
@@ -404,7 +224,7 @@ for _lock_path in "${_lock_paths[@]:1}"; do
     rmdir "$_lock_path"
   fi
 done
-_assert_eq "resurrect wait: a rejected coordinator creates no later buckets" \
+_assert_eq "startup lock: a rejected caller creates no later buckets" \
   0 "$_racy_extra_locks"
 rmdir "$_lock_current"
 
@@ -552,90 +372,52 @@ for _lock_offset in 0 1 2 3 4; do
   mkdir "$_old_lock"
   _old_locks+=("$_old_lock")
 done
-_lock_token=$(_acquire_resurrect_startup_lock_with_attempts 1)
-_release_resurrect_startup_lock "$_lock_token"
+_lock_token=$(_acquire_startup_lock_with_attempts 1)
+_release_startup_lock "$_lock_token"
 _old_lock_found=1
 for _old_lock in "${_old_locks[@]}"; do
   [[ -d "$_old_lock" ]] || _old_lock_found=0
 done
 if [[ "$_old_lock_found" == "1" ]]; then
-  _pass "resurrect wait: expired crash residue is ignored"
+  _pass "startup lock: expired crash residue is ignored"
 else
-  _fail "resurrect wait: expired crash residue is ignored"
+  _fail "startup lock: expired crash residue is ignored"
 fi
 rmdir "${_old_locks[@]}"
 unset XDG_RUNTIME_DIR
-_concurrent_wait_line=$(awk '/@ds_resurrect_restored_at/ { print NR; exit }' \
-  <<<"$_concurrent_log")
-_concurrent_create_line=$(awk '/new-session -d -s dev/ { print NR; exit }' \
-  <<<"$_concurrent_log")
-if [[ -n "$_concurrent_wait_line" && -n "$_concurrent_create_line" &&
-  "$_concurrent_wait_line" -lt "$_concurrent_create_line" ]]; then
-  _pass "resurrect wait: concurrent caller waits before creating a session"
-else
-  _fail "resurrect wait: concurrent caller waits before creating a session"
-fi
 
-# A caller for the same bootstrap name must also coordinate. Resurrect replaces
-# the sole placeholder pane when restoring from scratch, so attaching early
-# would hand the caller a pane that is about to be killed.
-printf '1234567890\n' >"$_resurrect_wait_marker"
+# The session can appear while a caller waits for the lock.
 export MOCK_TMUX_SESSION_ROWS=$'dev\t$9\t'
 export MOCK_SESSIONS="dev"
+rm -f "$_runtime_dir/created"
 _reset_tmux_log
-_do_session
-_same_target_log=$(_tmux_log)
-_assert_contains "resurrect wait: same target waits for cold restore" \
-  "@ds_resurrect_restored_at" "$_same_target_log"
-_assert_not_contains "resurrect wait: same target creates no second bootstrap" \
-  "new-session -d -s dev" "$_same_target_log"
+DS_NO_ATTACH=0 _do_session_with_startup_lock "$_runtime_dir/created"
+_assert_not_contains "startup lock: a session that appeared meanwhile is not created again" \
+  "new-session" "$(_tmux_log)"
+_assert_contains "startup lock: a session that appeared meanwhile is the target" ":\$9" \
+  "$(cat "$_runtime_dir/created" 2>/dev/null || true)"
 unset MOCK_TMUX_SESSION_ROWS MOCK_SESSIONS
 # shellcheck disable=SC2034  # sourced helpers read this global dynamically.
 DS_NO_ATTACH=0
 
-export MOCK_RESURRECT_DIR=""
-_resurrect_xdg=$(_tmpdir)
-_resurrect_xdg_path=$(XDG_DATA_HOME="$_resurrect_xdg" _resurrect_dir)
-_assert_eq "resurrect path: current default uses XDG data" \
-  "$_resurrect_xdg/tmux/resurrect" "$_resurrect_xdg_path"
-mkdir -p "$HOME/.tmux/resurrect"
-_resurrect_legacy_path=$(XDG_DATA_HOME="$_resurrect_xdg" _resurrect_dir)
-_assert_eq "resurrect path: preserves an existing legacy directory" \
-  "$HOME/.tmux/resurrect" "$_resurrect_legacy_path"
-rmdir "$HOME/.tmux/resurrect" "$HOME/.tmux"
-
-_resurrect_host_tools=$(_tmpdir)
-_resurrect_no_host_tools=$(_tmpdir)
-cat >"$_resurrect_host_tools/uname" <<'SH'
+_lock_host_tools=$(_tmpdir)
+_lock_no_host_tools=$(_tmpdir)
+cat >"$_lock_host_tools/uname" <<'SH'
 #!/bin/sh
 [ "$1" = -n ] || exit 2
 printf '%s\n' fixture.node.test
 SH
-cat >"$_resurrect_host_tools/tmux" <<'SH'
-#!/bin/sh
-printf '%s\n' "\$HOME/.fixture/\$HOSTNAME"
-SH
-chmod +x "$_resurrect_host_tools/"{tmux,uname}
-ln -s "$_resurrect_host_tools/tmux" "$_resurrect_no_host_tools/tmux"
-_resurrect_host_lock=$(PATH="$_resurrect_host_tools" XDG_RUNTIME_DIR="$_runtime_dir" \
-  _resurrect_startup_lock_base 2>&1)
-_assert_eq "resurrect wait: the lock uses the full kernel hostname without hostname(1)" \
-  "$_runtime_dir/ds/resurrect-startup.fixture.node.test" "$_resurrect_host_lock"
-_resurrect_host_dir=$(PATH="$_resurrect_host_tools" _resurrect_dir 2>&1)
-_assert_eq "resurrect path: a configured hostname expands through the kernel fallback" \
-  "$HOME/.fixture/fixture.node.test" "$_resurrect_host_dir"
-_resurrect_host_status=0
-PATH="$_resurrect_no_host_tools" XDG_RUNTIME_DIR="$_runtime_dir" \
-  _resurrect_startup_lock_base >/dev/null 2>&1 || _resurrect_host_status=$?
-_assert_exit "resurrect wait: no host identity means no startup lock" 1 "$_resurrect_host_status"
-_resurrect_host_status=0
-PATH="$_resurrect_no_host_tools" _resurrect_dir >/dev/null 2>&1 || _resurrect_host_status=$?
-_assert_exit "resurrect path: no host identity means no hostname expansion" 1 "$_resurrect_host_status"
+chmod +x "$_lock_host_tools/uname"
+_lock_host_base=$(PATH="$_lock_host_tools" XDG_RUNTIME_DIR="$_runtime_dir" \
+  _startup_lock_base 2>&1)
+_assert_eq "startup lock: the lock uses the full kernel hostname without hostname(1)" \
+  "$_runtime_dir/ds/startup.fixture.node.test" "$_lock_host_base"
+_lock_host_status=0
+PATH="$_lock_no_host_tools" XDG_RUNTIME_DIR="$_runtime_dir" \
+  _startup_lock_base >/dev/null 2>&1 || _lock_host_status=$?
+_assert_exit "startup lock: no host identity means no lock" 1 "$_lock_host_status"
 
-unset MOCK_SESSIONS MOCK_DS_MANAGED MOCK_DS_SHELL_NAME MOCK_CONTINUUM_RESTORE
-unset MOCK_RESURRECT_DIR MOCK_RESURRECT_MARKER_FILE MOCK_RESURRECT_BEGIN_FILE
-unset MOCK_CONTINUUM_RESTORE_MAX_DELAY MOCK_NOW MOCK_TMUX_START_TIME
-unset MOCK_TMUX_SERVER_FILE
+unset MOCK_SESSIONS MOCK_DS_MANAGED MOCK_DS_SHELL_NAME
 
 # The public warm path is invoked frequently from shell navigation. A current
 # status-label marker lets one exact session query serve both existence and
