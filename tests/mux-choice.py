@@ -437,10 +437,10 @@ class MuxChoice(FixtureCase):
     def test_wrong_default_is_an_error(self) -> None:
         result = self.ds(":work", DOTFILES_MUX="screen")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("must be tmux or herdr, not screen; --mux works", result.stderr)
+        self.assertIn("must be tmux, herdr or hc, not screen; --mux works", result.stderr)
         self.assertEqual(self.caller.opened("work"), [])
         self.host.default("screen")
-        self.assertIn("must be tmux or herdr, not screen", self.ds("host:work").stderr)
+        self.assertIn("must be tmux, herdr or hc, not screen", self.ds("host:work").stderr)
         self.assertEqual(self.host.opened("work"), [])
         # Shell startup must survive it, and an explicit choice needs no default.
         self.assertEqual(self.ds("init", "bash", DOTFILES_MUX="screen").returncode, 0)

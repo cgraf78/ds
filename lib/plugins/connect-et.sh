@@ -18,6 +18,14 @@ _connect_et() {
     fi
   done
   remote_cmd="$(_remote_state_write_command attach-next)" || return
+  if [[ "${MUX:-}" == hc ]]; then
+    # Before publishing a handoff, verify the remote login understands the
+    # new backend. Preserve stdin for the handoff and never run auto-attach.
+    local shell
+    shell=$(_shell_name)
+    remote_cmd="if command -v $shell >/dev/null 2>&1; then NO_MUX=1 NO_TMUX=1 $shell -lc 'command ds --mux hc -h' </dev/null >/dev/null 2>&1; else NO_MUX=1 NO_TMUX=1 bash -lc 'command ds --mux hc -h' </dev/null >/dev/null 2>&1; fi || { echo 'ds: the ds on this host does not support --mux hc; update it there' >&2; exit 1; }
+$remote_cmd"
+  fi
   # shellcheck disable=SC2029 # remote policy is deliberately expanded by the peer shell.
   if ! printf '%s\n' "${args[@]}" | ssh "$host" "$remote_cmd"; then
     echo "ds: failed to seed ET handoff state on $host" >&2
