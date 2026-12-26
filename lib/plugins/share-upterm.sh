@@ -296,11 +296,22 @@ _upterm_known_hosts_owner_file() {
   echo "$(_upterm_known_hosts_snapshot_base).owner"
 }
 
+# Print the `ps` field list $1 of process $2. For -p, procps looks at every
+# process of the machine, which takes over 100 ms on a busy host, and every kill
+# waits for it. -q reads the one process and prints the same. No other ps has
+# it, and a failure does not say why, so -p has the last word.
+_upterm_ps() {
+  if [[ "$OSTYPE" == linux* ]]; then
+    LC_ALL=C ps -o "$1" -ww -q "$2" 2>/dev/null && return
+  fi
+  LC_ALL=C ps -o "$1" -ww -p "$2" 2>/dev/null
+}
+
 _upterm_process_identity() {
   local pid="$1" target="$2" started identity
   local weekday month day clock year extra
   [[ "$pid" =~ ^[0-9]+$ ]] || return 2
-  if ! started=$(LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null); then
+  if ! started=$(_upterm_ps lstart= "$pid"); then
     kill -0 "$pid" 2>/dev/null && return 2
     return 1
   fi
@@ -1641,7 +1652,7 @@ _upterm_ttl_watcher_matches() {
     identity_status=$?
   fi
   ((identity_status == 0)) || return "$identity_status"
-  command_line=$(LC_ALL=C ps -ww -o command= -p "$pid" 2>/dev/null) || return 2
+  command_line=$(_upterm_ps command= "$pid") || return 2
   [[ "$command_line" == *"ds-upterm-ttl-$token"* ]]
 }
 
@@ -2150,7 +2161,7 @@ _upterm_supervisor_matches() {
     identity_status=$?
   fi
   ((identity_status == 0)) || return "$identity_status"
-  if ! command_line=$(LC_ALL=C ps -ww -o command= -p "$pid" 2>/dev/null); then
+  if ! command_line=$(_upterm_ps command= "$pid"); then
     # The process may exit between the lifetime and command probes. Recheck so
     # token-bound completion can distinguish that race from an inspection error.
     if _upterm_pid_matches_identity "$pid" "$identity"; then
