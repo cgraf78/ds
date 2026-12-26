@@ -23,7 +23,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from fixture_processes import FixtureCase, run_tests, stop_tmux
+from fixture_processes import FixtureCase, discard, run, run_tests, stop_tmux
 
 TESTS = pathlib.Path(__file__).resolve().parent
 DS = TESTS.parent / "bin" / "ds"
@@ -120,14 +120,8 @@ class Machine:
         (self.home / "herdr.json").write_text(json.dumps({"sessions": rows}))
 
     def tmux(self, *args: str) -> str:
-        result = subprocess.run(
-            [TMUX, "-S", self.socket, "-f", "/dev/null", *args],
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        argv = [TMUX, "-S", self.socket, "-f", "/dev/null", *args]
+        result = run(argv, env=self.env, text=True, timeout=15)
         return result.stdout.strip()
 
     def ensure_server(self) -> None:
@@ -148,9 +142,8 @@ class Machine:
 @unittest.skipUnless(TMUX and JQ, "tmux or jq is unavailable")
 class MuxChoice(FixtureCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="ds-mux-", dir="/tmp")
-        self.addCleanup(temporary.cleanup)
-        root = pathlib.Path(temporary.name)
+        root = pathlib.Path(tempfile.mkdtemp(prefix="ds-mux-", dir="/tmp"))
+        self.addCleanup(discard, root)
         self.caller = Machine(root, "caller")
         self.host = Machine(root, "host")
         for machine in (self.caller, self.host):
@@ -163,15 +156,7 @@ class MuxChoice(FixtureCase):
         self, *args: str, machine: Machine | None = None, **env: str
     ) -> subprocess.CompletedProcess:
         machine = machine or self.caller
-        return subprocess.run(
-            [BASH, str(DS), *args],
-            env={**machine.env, **env},
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        return run([BASH, DS, *args], env={**machine.env, **env}, text=True, timeout=30)
 
     def name(self) -> str:
         self.count += 1
@@ -424,15 +409,12 @@ class MuxChoice(FixtureCase):
                 self.host.default(default)
                 self.host.herdr_sessions(*running)
                 line = f"NO_MUX=1 NO_TMUX=1 DS_SHELL_NAME=bash bash -lc {shlex.quote(FROZEN)}"
-                result = subprocess.run(
+                result = run(
                     ["ssh", "-t", "host", line],
                     env=self.caller.env,
                     executable=str(self.caller.home / "bin" / "ssh"),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
                     text=True,
                     timeout=30,
-                    check=False,
                 )
                 self.assertRegex(
                     result.stdout + result.stderr, re.compile("terminal", re.IGNORECASE)

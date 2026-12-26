@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -11,7 +12,7 @@ import sys
 import time
 import traceback
 import unittest
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
@@ -79,8 +80,50 @@ def stop(child: subprocess.Popen) -> None:
     raise AssertionError(f"Could not stop fixture process group {child.pid}")
 
 
+def run(
+    argv: Sequence[str | os.PathLike], *, timeout: float, **options
+) -> subprocess.CompletedProcess:
+    """subprocess.run without input for a fixture command, which ends its group at the limit.
+
+    subprocess.run ends only the command itself then. A `ds` that it started goes on,
+    and once the fixture's folder is gone, tmux falls back to the user's own server.
+    discard() ends what left the group.
+    """
+    child = None
+    try:
+        with protected():
+            child = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                **options,
+            )
+        stdout, stderr = child.communicate(timeout=timeout)
+    except BaseException:
+        if child is not None and child.returncode is None:
+            # The group exists for as long as its leader is not reaped. SIGKILL,
+            # because a trap could still open a session.
+            os.killpg(child.pid, signal.SIGKILL)
+            # Ends when the last process that holds the output has ended.
+            child.communicate(timeout=3)
+        raise
+    return subprocess.CompletedProcess(child.args, child.returncode, stdout, stderr)
+
+
 def _table() -> dict[int, tuple[int, str]]:
     """Read parent edges and start times together, without inspecting command lines."""
+    if sys.platform.startswith("linux"):
+        # On a busy machine ps can take longer than any sensible limit.
+        table = {}
+        for name in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                fields = Path("/proc", name, "stat").read_bytes().rsplit(b")", 1)[1].split()
+            except OSError:
+                continue
+            table[int(name)] = (int(fields[1]), fields[19].decode())
+        return table
     with subprocess.Popen(
         ["/bin/ps", "-axo", "pid=,ppid=,lstart="],
         env={"LC_ALL": "C"},
@@ -149,6 +192,18 @@ def reap(owned: dict[int, str] | None = None, *, exclude: int | None = None) -> 
                     pass
             time.sleep(0.03)
     raise AssertionError(f"Surviving fixture PIDs: {sorted(direct | owned.keys())}")
+
+
+@protected()
+def discard(folder: str) -> None:
+    """End every process of a fixture, then delete its folder.
+
+    One step on purpose: when a process cannot be ended, the folder has to stay.
+    Without it, tmux falls back to the user's own server, and a ds that still runs
+    would open its session there.
+    """
+    reap()
+    shutil.rmtree(folder)
 
 
 @protected()

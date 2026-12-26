@@ -11,8 +11,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from fixture_processes import protected, run_tests, stop
+import fixture_processes
+from fixture_processes import discard, protected, run, run_tests, stop
 
 E2E = runpy.run_path(str(Path(__file__).with_name("agent-link-e2e.py")))
 
@@ -60,6 +62,14 @@ def alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     return True
+
+
+def running(pid: int) -> bool:
+    """Like alive, but a killed process that nobody has collected yet does not count."""
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
+    )
+    return bool(state.stdout.strip()) and not state.stdout.strip().startswith("Z")
 
 
 def run_child(argv: list[str], env: dict[str, str] | None = None) -> int:
@@ -125,6 +135,43 @@ class Cleanup(unittest.TestCase):
             self.assertEqual(rc, 143)
             self.assertFalse(Path((Path(directory) / "socket-dir").read_text().strip()).exists())
             self.assertEqual(list(Path(directory).glob("ds-test-suite.*")), [])
+
+    def test_command_at_its_limit_leaves_nothing(self) -> None:
+        """A `ds` that outlived its fixture's folder would open a session for the user."""
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "pid"
+            # The inner shell, like a slow ds, survives the end of the command
+            # that started it, and even a request to stop.
+            inner = """trap '' TERM; echo "$$" >"$1.new"; mv "$1.new" "$1"
+while :; do sleep 0.1; done"""
+            outer = 'sh -c "$1" inner "$2" & wait'
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run(["sh", "-c", outer, "outer", inner, report], timeout=1)
+            pid = int(report.read_text())
+            self.addCleanup(lambda: running(pid) and os.kill(pid, signal.SIGKILL))
+            self.assertTrue(E2E["wait_for"](lambda: not running(pid), 5), f"process {pid} lives on")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs adopted children")
+    def test_detached_process_ends_before_its_folder(self) -> None:
+        """A helper that gave a ds its own process group keeps it from the limit's kill."""
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        report = Path(directory) / "pid"
+        inner = """echo "$$" >"$1.new"; mv "$1.new" "$1"; exec sleep 60"""
+        outer = """import subprocess, sys
+subprocess.Popen(["sh", "-c", *sys.argv[1:]], start_new_session=True).wait()"""
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run([sys.executable, "-c", outer, inner, "inner", report], timeout=1)
+        pid = int(report.read_text())
+        self.addCleanup(lambda: running(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertTrue(running(pid), "the case needs a process that the kill missed")
+        # The folder stays while anything could still run in it.
+        with mock.patch.object(fixture_processes, "reap", side_effect=AssertionError):
+            self.assertRaises(AssertionError, discard, directory)
+        self.assertTrue(report.exists(), "the folder went before its process")
+        discard(directory)
+        self.assertFalse(running(pid), f"process {pid} lives on")
+        self.assertFalse(report.exists(), "the folder is still there")
 
     def test_term(self) -> None:
         self.check_exit(str(int(signal.SIGTERM)), 143)
