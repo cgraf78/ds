@@ -345,35 +345,10 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
             self.tmux("show-environment", "-t", target, "DS_MANAGED", check=False).returncode, 0
         )
 
-    def test_resurrect_does_not_save_an_inherited_owner(self):
-        self.create("native")
-        self.tmux("set-option", "-g", "@ds_managed", "1")
-        self.tmux("set-option", "-g", "@ds_shell", "bash")
-        snapshot = self.root / "snapshot"
-        snapshot.touch()
-        self.ds("resurrect", "save", snapshot, LANG="C.UTF-8")
-        self.assertEqual(snapshot.read_text(), "")
-
-    def test_resurrect_targets_the_id_of_a_literal_name(self):
-        ordinary = self.create("ordinary")
-        literal = self.create(ordinary)
-        snapshot = self.root / "snapshot"
-        snapshot.write_text(f"ds-v1\t{ordinary}\tbash\n")
-        self.ds("resurrect", "restore", snapshot, LANG="C.UTF-8")
-        self.assertEqual(self.tmux("show-options", "-qv", "-t", ordinary, "@ds_managed").stdout, "")
-        self.assertEqual(
-            self.tmux("show-options", "-qv", "-t", literal, "@ds_managed").stdout, "1\n"
-        )
-
-    def test_resurrect_does_not_finish_a_replacement_servers_restore(self):
-        target = self.create("ordinary")
-        snapshot = self.root / "snapshot"
-        snapshot.write_text("ds-v1\tordinary\tbash\n")
-        result = self.ds("resurrect", "restore", snapshot, PROBE_RACE="setup-restart", check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.sessions(), ["replacement"])
-        self.assertEqual(self.tmux("show-options", "-qv", "-t", target, "@ds_managed").stdout, "")
-        self.assertEqual(self.tmux("show-options", "-gqv", "@ds_resurrect_restored_at").stdout, "")
+    def test_a_new_session_that_vanishes_during_setup_is_named(self):
+        result = self.ds(":fresh", "--no-attach", PROBE_RACE="setup-restart", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("session 'fresh' disappeared during setup", result.stderr)
 
     def test_leftover_profile_files_and_dashes_have_no_meaning(self):
         config = pathlib.Path(self.env["XDG_CONFIG_HOME"]) / "ds"

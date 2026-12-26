@@ -7,9 +7,6 @@
 #        ds --killall [HOST]             kill all ds sessions
 #        ds --share [:SESSION]           share a session (defaults to current)
 #        ds --unshare [:SESSION]         stop sharing (defaults to current)
-#        ds resurrect save FILE        save ds metadata into a resurrect snapshot
-#        ds resurrect begin            mark a resurrect restore in progress
-#        ds resurrect restore [FILE]   restore ds metadata from a snapshot
 #        ds init <bash|zsh>            print shell integration snippet
 #
 # Sessions:    any name of letters, digits, dash and underscore (e.g., dev, dev-work, myproject)
@@ -95,7 +92,6 @@ HOST=""
 ADDRESS_SEEN=0
 CONNECT="ssh"
 INIT_SHELL=""
-RESURRECT_FILE=""
 DS_SHARE_VIA="${DS_SHARE_VIA:-}"
 DS_NO_ATTACH="${DS_NO_ATTACH:-0}"
 DS_SHARE_INFO_FILE="${DS_SHARE_INFO_FILE:-}"
@@ -136,9 +132,6 @@ _usage() {
   echo "       ds --killall [HOST]             kill all ds sessions"
   echo "       ds --share [:SESSION]           share a session (defaults to current)"
   echo "       ds --unshare [:SESSION]         stop sharing (defaults to current)"
-  echo "       ds resurrect save FILE        save ds metadata into a resurrect snapshot"
-  echo "       ds resurrect begin            mark a resurrect restore in progress"
-  echo "       ds resurrect restore [FILE]   restore ds metadata from a snapshot"
   echo "       ds init <bash|zsh>            print shell integration snippet"
   echo "       ds agent-link status          show the SSH agent link (see the manual)"
   echo ""
@@ -163,7 +156,7 @@ _usage() {
   echo "can't do what you asked, it stops and says which --mux can."
   echo ""
   echo "Use -c herdr-remote to run the Herdr client locally for a remote attach."
-  echo "Bulk kill, sharing, and resurrect are tmux-only."
+  echo "Bulk kill and sharing are tmux-only."
   echo ""
   echo "Examples:"
   echo "  ds                     start or attach to default 'ds' session"
@@ -1424,13 +1417,6 @@ _tmux_session_identity() {
   printf '%s\n' "$row"
 }
 
-_tmux_generation() {
-  local generation
-  generation=$(tmux display-message -p "$_DS_TMUX_GENERATION_FORMAT") || return 1
-  [[ "$generation" =~ ^[0-9]+:[0-9]+$ ]] || return 1
-  printf '%s\n' "$generation"
-}
-
 # IDs survive rename, but restart can recycle them on the very same socket.
 # Check generation and ID in the command queue that performs the operation.
 _tmux_on_session() {
@@ -1655,160 +1641,8 @@ _reconcile_ds_session() {
     "$_DS_STATUS_LABELS_VERSION:$session_id"
 }
 
-# Match the full node name used by existing snapshot paths and locks, even on
-# minimal systems that provide uname but omit the standalone hostname utility.
-_resurrect_hostname() {
-  local host
-  if ! host=$(hostname 2>/dev/null) || [[ -z "$host" ]]; then
-    host=$(uname -n 2>/dev/null) || return 1
-  fi
-  [[ -n "$host" ]] || return 1
-  printf '%s\n' "$host"
-}
-
-_resurrect_dir() {
-  local host path
-  path=$(tmux show-options -gqv @resurrect-dir 2>/dev/null) || path=""
-  if [[ -z "$path" ]]; then
-    if [[ -d "$HOME/.tmux/resurrect" ]]; then
-      path="$HOME/.tmux/resurrect"
-    else
-      path="${XDG_DATA_HOME:-$HOME/.local/share}/tmux/resurrect"
-    fi
-  fi
-  path="${path//\$HOME/$HOME}"
-  if [[ "$path" == *"\$HOSTNAME"* ]]; then
-    host=$(_resurrect_hostname) || return 1
-    path="${path//\$HOSTNAME/$host}"
-  fi
-  path="${path/#\~/$HOME}"
-  printf '%s\n' "$path"
-}
-
-_resurrect_restore_expected() {
-  local enabled max_delay now provider_enabled resurrect_dir server_start
-  enabled=$(tmux show-options -gqv @continuum-restore 2>/dev/null) || enabled=""
-  # tmux-tools owns the default-server coordinator and publishes only this
-  # tmux option. Reading that narrow signal keeps DS a pure consumer: DS does
-  # not need to execute, install, or otherwise depend on tmux-tools itself.
-  provider_enabled=$(tmux show-options -gqv \
-    @tmux-tools-resurrect-auto-restore 2>/dev/null) || provider_enabled=""
-  [[ ("$enabled" == "on" || "$provider_enabled" == "on") &&
-    ! -f "$HOME/tmux_no_auto_restore" ]] || return 1
-  resurrect_dir=$(_resurrect_dir) || return 1
-  [[ -f "$resurrect_dir/last" ]] || return 1
-
-  server_start=$(tmux display-message -p '#{start_time}' 2>/dev/null) || return 1
-  max_delay=$(tmux show-options -gqv @continuum-restore-max-delay \
-    2>/dev/null) || max_delay=""
-  [[ "$max_delay" =~ ^[0-9]+$ ]] || max_delay=10
-  now=$(_epoch_seconds) || return 1
-  [[ "$server_start" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || return 1
-  ((server_start > now - max_delay))
-}
-
 _epoch_seconds() {
   date +%s
-}
-
-_wait_for_resurrect_restore() {
-  local server_start="$1" marker restoring
-  local start_attempts="${2:-30}" restore_attempts="${3:-300}"
-  local attempts="$start_attempts"
-
-  while ((attempts > 0)); do
-    marker=$(tmux show-options -gqv @ds_resurrect_restored_at 2>/dev/null) ||
-      marker=""
-    [[ "$marker" == "$server_start" ]] && return 0
-    restoring=$(tmux show-options -gqv @ds_resurrect_restoring_at 2>/dev/null) ||
-      restoring=""
-    [[ "$restoring" == "$server_start" ]] && break
-    sleep 0.1
-    attempts=$((attempts - 1))
-  done
-  [[ "$restoring" == "$server_start" ]] || return 1
-
-  attempts="$restore_attempts"
-  while ((attempts > 0)); do
-    marker=$(tmux show-options -gqv @ds_resurrect_restored_at 2>/dev/null) ||
-      marker=""
-    [[ "$marker" == "$server_start" ]] && return 0
-    sleep 0.1
-    attempts=$((attempts - 1))
-  done
-  return 1
-}
-
-_do_resurrect_begin() {
-  local generation
-  generation=$(_tmux_generation) || return 1
-  _tmux_guard "$generation" set-option -g @ds_resurrect_restoring_at "${generation##*:}"
-}
-
-_do_resurrect_save() {
-  local file="$1" chmod_file records="" rows identity marker info session shell id
-
-  [[ -f "$file" && ! -L "$file" ]] || {
-    printf 'ds: resurrect snapshot not found or not a regular file: %s\n' "$file" >&2
-    return 1
-  }
-  chmod_file="$file"
-  [[ "$chmod_file" == -* ]] && chmod_file="./$chmod_file"
-  chmod 0600 "$chmod_file" || {
-    printf 'ds: cannot secure resurrect snapshot: %s\n' "$file" >&2
-    return 1
-  }
-  rows=$(_tmux_sessions) || rows=""
-  while IFS=$'\t' read -r identity marker info session; do
-    [[ -n "$session" ]] || continue
-    _tmux_valid_identity "$identity" || continue
-    id="${identity##*:}"
-    # Saved records confer ownership on restore. Never infer it from an
-    # inherited format value, and reject an ID recycled during the snapshot.
-    _session_is_managed "$id" || continue
-    shell=$(_session_shell_name "$id") || continue
-    [[ "$(_tmux_session_identity "$id")" == "$identity" ]] || continue
-    printf -v records '%sds-v1\t%s\t%s\n' "$records" "$session" "$shell"
-  done <<<"$rows"
-
-  [[ -z "$records" ]] || printf '%s' "$records" >>"$file"
-}
-
-_do_resurrect_restore() {
-  local file="${1:-}" kind session shell extra session_id generation rows row identity marker
-  if [[ -z "$file" ]]; then
-    file=$(_resurrect_dir) || {
-      printf 'ds: cannot resolve the resurrect snapshot directory\n' >&2
-      return 1
-    }
-    file="$file/last"
-  fi
-  [[ -f "$file" ]] || {
-    printf 'ds: resurrect snapshot not found: %s\n' "$file" >&2
-    return 1
-  }
-
-  generation=$(_tmux_generation) || return 1
-  rows=$(_tmux_sessions) || rows=""
-
-  while IFS=$'\t' read -r kind session shell extra; do
-    [[ "$kind" == "ds-v1" && -n "$session" && -z "$extra" ]] || continue
-    [[ "$session" != *$'\n'* && "$shell" =~ ^[A-Za-z0-9._+-]+$ ]] || continue
-    row=$(_tmux_find_session "$session" "$rows") || continue
-    IFS=$'\t' read -r identity marker _ <<<"$row"
-    _tmux_valid_identity "$identity" || continue
-    [[ "${identity%:*}" == "$generation" ]] || continue
-    session_id="${identity##*:}"
-    # Skip records already reconciled for this shell, matching the attach
-    # path, which leaves marked sessions (and local overrides) alone.
-    if [[ "$marker" == 1 && "$(_session_shell_name "$session_id")" == "$shell" ]]; then
-      continue
-    fi
-    _reconcile_ds_session "$session_id" "$session_id" "$shell" "$identity" || continue
-  done <"$file"
-
-  # An old hook must not release startup on a replacement server.
-  _tmux_guard "$generation" set-option -g @ds_resurrect_restored_at "${generation##*:}"
 }
 
 _session_option_set() {
@@ -2431,7 +2265,7 @@ _prepare_existing() {
 }
 
 _do_session_prepare() {
-  local startup_restore="$1" row="$2" identity marker session_id
+  local row="$1" identity marker session_id
   if [[ -n "$row" ]]; then
     IFS=$'\t' read -r identity marker _ <<<"$row"
     _tmux_valid_identity "$identity" || return 1
@@ -2461,39 +2295,29 @@ _do_session_prepare() {
       [[ -n "$create_out" ]] && printf '%s\n' "$create_out" >&2
       return 1
     fi
-    _do_session_prepare 0 "$row"
+    _do_session_prepare "$row"
     return
   fi
-  if [[ "$startup_restore" == "detect" ]]; then
-    startup_restore=0
-    _resurrect_restore_expected && startup_restore=1
-  fi
-  if [[ "$startup_restore" == "1" ]]; then
-    local server_start
-    server_start=$(tmux display-message -p '#{start_time}') || server_start=""
-    [[ -z "$server_start" ]] || _wait_for_resurrect_restore "$server_start" || true
-  fi
-
-  # A restore hook marks saved ds sessions before this point. Keep their
-  # restored layout intact; otherwise finish the fresh bootstrap normally.
+  _reconcile_ds_session "$session_id" "$session_id" "$shell_name" "$target_identity" || true
   [[ "$(_tmux_session_identity "$session_id")" == "$target_identity" ]] || {
     printf "ds: session '%s' disappeared during setup\n" "$SESSION" >&2
     return 1
   }
-  if _session_is_managed "$session_id"; then
-    return
-  fi
-
-  _reconcile_ds_session "$session_id" "$session_id" "$shell_name" "$target_identity" || true
-  [[ "$(_tmux_session_identity "$session_id")" == "$target_identity" ]] || return 1
   if [[ -n "${DS_SHARE_VIA:-}" ]]; then
     _share_start "$SESSION" "$target_identity"
   fi
 }
 
-_resurrect_startup_lock_base() {
+# One ds at a time creates sessions on a machine, so that a second one finds
+# the session of the first one finished. The host's full node name is part of
+# the lock's name because hosts can share a folder; minimal systems have uname
+# but not hostname.
+_startup_lock_base() {
   local host root tmp
-  host=$(_resurrect_hostname) || return 1
+  if ! host=$(hostname 2>/dev/null) || [[ -z "$host" ]]; then
+    host=$(uname -n 2>/dev/null) || return 1
+  fi
+  [[ -n "$host" ]] || return 1
   host="${host//[^A-Za-z0-9._-]/_}"
   root="${XDG_RUNTIME_DIR:-}"
   if [[ "$root" == /* && ! -d "$root" && "$EUID" != 0 ]]; then
@@ -2507,12 +2331,12 @@ _resurrect_startup_lock_base() {
     [[ "$tmp" == /* ]] || tmp=/tmp
     root="${tmp%/}/ds-$(id -u)"
   fi
-  printf '%s/resurrect-startup.%s\n' "$root" "$host"
+  printf '%s/startup.%s\n' "$root" "$host"
 }
 
-_resurrect_startup_lock_paths() {
+_startup_lock_paths() {
   local base generation now offset separator=""
-  base=$(_resurrect_startup_lock_base) || return 1
+  base=$(_startup_lock_base) || return 1
   now=$(_epoch_seconds) || return 1
   [[ "$now" =~ ^[0-9]+$ ]] || return 1
   generation=$((now / 10))
@@ -2523,10 +2347,10 @@ _resurrect_startup_lock_paths() {
   printf '\n'
 }
 
-_acquire_resurrect_startup_lock_with_attempts() {
+_acquire_startup_lock_with_attempts() {
   local max_attempts="$1"
   local attempts=0 lock locks owner path root token
-  root=$(_resurrect_startup_lock_base) || return 1
+  root=$(_startup_lock_base) || return 1
   root=${root%/*}
   [[ ! -L "$root" ]] || return 1
   (umask 077 && mkdir -p "$root") || return 1
@@ -2537,7 +2361,7 @@ _acquire_resurrect_startup_lock_with_attempts() {
   chmod 0700 "$root" || return 1
 
   while ((attempts < max_attempts)); do
-    IFS=$'\t' read -r -a locks < <(_resurrect_startup_lock_paths) || return 1
+    IFS=$'\t' read -r -a locks < <(_startup_lock_paths) || return 1
     token=""
     for path in "${locks[@]}"; do
       if _mkdir_lock -m 0700 "$path" 2>/dev/null; then
@@ -2546,7 +2370,7 @@ _acquire_resurrect_startup_lock_with_attempts() {
         fi
         token+="$path"
       else
-        _release_resurrect_startup_lock "$token" >/dev/null 2>&1 || true
+        _release_startup_lock "$token" >/dev/null 2>&1 || true
         token=""
         break
       fi
@@ -2558,15 +2382,15 @@ _acquire_resurrect_startup_lock_with_attempts() {
     attempts=$((attempts + 1))
     sleep 0.1
   done
-  echo "ds: timed out waiting for tmux restore coordinator" >&2
+  echo "ds: timed out waiting for another ds to create its session" >&2
   return 1
 }
 
-_acquire_resurrect_startup_lock() {
-  _acquire_resurrect_startup_lock_with_attempts 600
+_acquire_startup_lock() {
+  _acquire_startup_lock_with_attempts 600
 }
 
-_release_resurrect_startup_lock() {
+_release_startup_lock() {
   local token="$1" lock rc=0
   local locks=()
   [[ -n "$token" ]] || return 0
@@ -2582,26 +2406,17 @@ _release_resurrect_startup_lock() {
 # that waits for this subshell. A pipe would not do, because a tmux server that
 # starts here inherits it and keeps it open.
 _do_session_with_startup_lock() (
-  local lock server_start sessions row startup_restore=detect
-  lock=$(_acquire_resurrect_startup_lock) || return 1
-  trap '_release_resurrect_startup_lock "$lock" >/dev/null 2>&1 || true' EXIT
+  local lock sessions row
+  lock=$(_acquire_startup_lock) || return 1
+  trap '_release_startup_lock "$lock" >/dev/null 2>&1 || true' EXIT
 
   # Requery after acquiring the host-scoped lock: another ds caller may
-  # have created the bootstrap or completed restoration while we waited.
+  # have created the session while we waited.
   sessions=$(_tmux_sessions) || sessions=""
-  if [[ -n "$sessions" ]]; then
-    startup_restore=0
-    if _resurrect_restore_expected; then
-      server_start=$(tmux display-message -p '#{start_time}') || server_start=""
-      [[ -z "$server_start" ]] ||
-        _wait_for_resurrect_restore "$server_start" || true
-      sessions=$(_tmux_sessions) || sessions=""
-    fi
-  fi
   row=$(_tmux_find_session "$SESSION" "$sessions") || row=""
-  _do_session_prepare "$startup_restore" "$row" || return
+  _do_session_prepare "$row" || return
   # Do not hold startup coordination across an interactive attachment.
-  _release_resurrect_startup_lock "$lock" || return
+  _release_startup_lock "$lock" || return
   trap - EXIT
   [[ "$DS_NO_ATTACH" != 1 ]] || return 0
   { printf '%s\n' "$target_identity" >"$1"; } 2>/dev/null && return
@@ -2611,7 +2426,7 @@ _do_session_with_startup_lock() (
 )
 
 _do_session() {
-  local identity="" marker="" row sessions target_identity="" created
+  local identity="" row sessions target_identity="" created
   sessions=$(_tmux_sessions) || sessions=""
   row=$(_tmux_find_session "$SESSION" "$sessions") || row=""
   if [[ "$TARGET_LITERAL" == 1 ]]; then
@@ -2621,11 +2436,10 @@ _do_session() {
       return 1
     fi
   else
-    IFS=$'\t' read -r identity marker _ <<<"$row"
-    if [[ -z "$identity" ]] ||
-      { [[ "$marker" != 1 ]] && _resurrect_restore_expected; }; then
+    IFS=$'\t' read -r identity _ <<<"$row"
+    if [[ -z "$identity" ]]; then
       # Next to the lock, in a folder that only this user can read.
-      created=$(_resurrect_startup_lock_base) || return 1
+      created=$(_startup_lock_base) || return 1
       created="${created%/*}/created.$$"
       _do_session_with_startup_lock "$created" || return
       { IFS= read -r target_identity <"$created"; } 2>/dev/null || return 0
@@ -2635,7 +2449,7 @@ _do_session() {
     fi
   fi
 
-  _do_session_prepare 0 "$row" || return
+  _do_session_prepare "$row" || return
   if [[ "$TARGET_LITERAL" == 1 && "$DS_NO_ATTACH" == 1 &&
     "$(_tmux_session_identity "${target_identity##*:}")" != "$target_identity" ]]; then
     printf "ds: session '%s' disappeared during setup\n" "$SESSION" >&2
@@ -2826,7 +2640,7 @@ _ds_completion_candidates() {
     fi
     if [[ "$prefix" != -* && "$action" == session && "$mux" != herdr &&
           "$remote" == 0 && "$needs_remote" == 0 && -z "$session_kind" ]]; then
-        printf '%s\n' init resurrect agent-link
+        printf '%s\n' init agent-link
     fi
     # Once a host or session is supplied, don't substitute another target.
     [[ "$prefix" != -* && "$remote" != 1 && "$session_kind" != named ]] || return 0
@@ -3088,20 +2902,6 @@ INIT_EOF
         completed=("${COMP_WORDS[@]:0:COMP_CWORD}")
         raw="$cur"
     fi
-    # resurrect is a standalone hook command: `ds resurrect save FILE`,
-    # `ds resurrect begin`, or `ds resurrect restore [FILE]`. Only its
-    # snapshot slot takes a path; a session named save or restore elsewhere
-    # completes normally.
-    if [[ "${COMP_WORDS[1]:-}" == resurrect ]] && (( COMP_CWORD >= 2 )); then
-        if (( COMP_CWORD == 2 )); then
-            COMPREPLY=($(compgen -W "save begin restore" -- "$cur"))
-        elif (( COMP_CWORD == 3 )) && [[ "$prev" == save || "$prev" == restore ]]; then
-            local IFS=$'\n'
-            compopt -o filenames 2>/dev/null
-            COMPREPLY=($(compgen -f -- "$cur"))
-        fi
-        return
-    fi
     if [[ "${COMP_WORDS[1]:-}" == agent-link ]] && (( COMP_CWORD >= 2 )); then
         (( COMP_CWORD > 2 )) || COMPREPLY=($(compgen -W "status path repair-login tmux-hooks" -- "$cur"))
         return
@@ -3196,18 +2996,6 @@ INIT_EOF
       _emit_completion_file_contract "    "
       cat <<'INIT_EOF'
     shells=(bash zsh)
-    # resurrect is a standalone hook command: `ds resurrect save FILE`,
-    # `ds resurrect begin`, or `ds resurrect restore [FILE]`. Only its
-    # snapshot slot takes a path; a session named save or restore elsewhere
-    # completes normally.
-    if [[ "${words[2]:-}" == resurrect ]] && (( CURRENT >= 3 )); then
-        if (( CURRENT == 3 )); then
-            compadd -- save begin restore
-        elif (( CURRENT == 4 )) && [[ "$prev" == save || "$prev" == restore ]]; then
-            _files
-        fi
-        return
-    fi
     if [[ "${words[2]:-}" == agent-link ]] && (( CURRENT >= 3 )); then
         (( CURRENT > 3 )) || compadd -- status path repair-login tmux-hooks
         return
@@ -3679,45 +3467,10 @@ while [[ $# -gt 0 ]]; do
         shift
         continue
       fi
-      [[ $# -ge 2 ]] || {
-        echo "ds: resurrect requires save, begin, or restore" >&2
-        exit 1
-      }
-      case "$2" in
-        save)
-          [[ $# -eq 3 ]] || {
-            echo "ds: resurrect save requires a snapshot file" >&2
-            exit 1
-          }
-          ACTION="resurrect-save"
-          RESURRECT_FILE="$3"
-          shift 3
-          ;;
-        begin)
-          [[ $# -eq 2 ]] || {
-            echo "ds: resurrect begin takes no arguments" >&2
-            exit 1
-          }
-          ACTION="resurrect-begin"
-          shift 2
-          ;;
-        restore)
-          [[ $# -le 3 ]] || {
-            echo "ds: resurrect restore takes at most one snapshot file" >&2
-            exit 1
-          }
-          ACTION="resurrect-restore"
-          if [[ $# -eq 3 ]]; then
-            RESURRECT_FILE="$3"
-            shift
-          fi
-          shift 2
-          ;;
-        *)
-          echo "ds: resurrect requires save, begin, or restore" >&2
-          exit 1
-          ;;
-      esac
+      # Retired. A tmux server that started before still calls this word from
+      # its tmux-resurrect hooks, for as long as it runs. Without the word, ds
+      # would take it for a host and connect to it.
+      exit 0
       ;;
     -h | --help)
       _usage
@@ -3755,9 +3508,9 @@ if [[ "$ACTION" == "list" && -n "$SESSION" ]]; then
   exit 1
 fi
 
-# Hooks take a shell or snapshot path, not a session address.
-if [[ ("$ACTION" == init || "$ACTION" == resurrect-*) && "$ADDRESS_SEEN" == 1 ]]; then
-  echo "ds: ${ACTION%%-*} does not take a session address" >&2
+# The hook takes a shell, not a session address.
+if [[ "$ACTION" == init && "$ADDRESS_SEEN" == 1 ]]; then
+  echo "ds: init does not take a session address" >&2
   exit 1
 fi
 
@@ -3800,8 +3553,8 @@ if [[ -n "$HOST" ]]; then
   fi
 else
   case "$ACTION" in
-    # Shell startup and tmux's own hooks involve no choice.
-    init | resurrect-*) MUX="${MUX:-tmux}" ;;
+    # Shell startup involves no choice.
+    init) MUX="${MUX:-tmux}" ;;
     *) MUX=$(_choose_mux "$MUX") || exit 1 ;;
   esac
 fi
@@ -3926,15 +3679,6 @@ case "$ACTION" in
     ;;
   unshare)
     _do_unshare
-    ;;
-  resurrect-save)
-    _do_resurrect_save "$RESURRECT_FILE"
-    ;;
-  resurrect-begin)
-    _do_resurrect_begin
-    ;;
-  resurrect-restore)
-    _do_resurrect_restore "$RESURRECT_FILE"
     ;;
   session)
     _do_session

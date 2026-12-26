@@ -66,8 +66,8 @@ Hook and background modes stay silent and exit 0.
 - Local `@ds_managed` (session option; `DS_MANAGED` env as legacy fallback)
   marks sessions created by ds; an inherited global marker does not authorize
   bulk kill.
-- `bin/ds` reads tmux-tools' `@tmux-tools-resurrect-auto-restore` to
-  wait out a restore; that option name is a cross-repo contract.
+- `ds resurrect ...` is retired but stays a reserved word that does nothing and
+  exits 0: tmux servers started before its removal call it from their hooks.
 - `support/install-checkout.sh` must stay Bash 3.2-safe: it runs under
   macOS system Bash before checking that Bash 4+ is first on `PATH`.
 - Running `autossh` links repeat the command they were started with
