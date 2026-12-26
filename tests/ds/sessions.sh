@@ -310,11 +310,51 @@ export XDG_RUNTIME_DIR="$_runtime_dir"
 _reset_tmux_log
 _do_session
 _concurrent_log=$(_tmux_log)
+_reset_tmux_log
+DS_NO_ATTACH=0 _do_session_with_startup_lock "$_runtime_dir/no-folder/created"
+_assert_contains "startup lock: a session that cannot be noted is attached at once" \
+  "attach-session -t '\$1'" "$(_tmux_log)"
+_reset_tmux_log
+DS_NO_ATTACH=0 _do_session_with_startup_lock "$_runtime_dir/created"
+_assert_not_contains "startup lock: the caller attaches a session that was noted" \
+  "attach-session" "$(_tmux_log)"
+_assert_contains "startup lock: the note names the session" ":\$1" \
+  "$(cat "$_runtime_dir/created" 2>/dev/null || true)"
+if [[ -w /dev/full ]]; then
+  ln -s /dev/full "$_runtime_dir/full"
+  DS_NO_ATTACH=0 _do_session_with_startup_lock "$_runtime_dir/full"
+  _assert_contains "startup lock: a full disk does not keep a session from its attach" \
+    "attach-session -t '\$1'" "$(_tmux_log)"
+  if [[ ! -L "$_runtime_dir/full" ]]; then
+    _pass "startup lock: a full disk leaves no note"
+  else
+    _fail "startup lock: a full disk leaves no note"
+  fi
+fi
 _lock_base=$(_resurrect_startup_lock_base)
 if [[ "$_lock_base" == "$_runtime_dir/ds/resurrect-startup."?* ]]; then
   _pass "resurrect wait: the reboot-scoped lock has a hostname suffix"
 else
   _fail "resurrect wait: the reboot-scoped lock has a hostname suffix"
+fi
+# A runtime folder that ds cannot use must not keep it from creating a session.
+_lock_tmp=$(_tmpdir)
+_lock_base_for() {
+  TMPDIR="$_lock_tmp" XDG_RUNTIME_DIR="$1" _resurrect_startup_lock_base
+}
+_lock_fallback="$_lock_tmp/ds-$(id -u)/resurrect-startup."
+# Root can write everywhere, and owns /tmp, which others can write to as well.
+# It must not create a folder that belongs to somebody else.
+if [[ $(id -u) -ne 0 ]]; then
+  _assert_contains "startup lock: another user's runtime folder is not used" "$_lock_fallback" \
+    "$(_lock_base_for /tmp)"
+  mkdir -m 500 "$_lock_tmp/read-only"
+  _assert_contains "startup lock: a read-only runtime folder is not used" "$_lock_fallback" \
+    "$(_lock_base_for "$_lock_tmp/read-only")"
+  _assert_contains "startup lock: a missing runtime folder is created" \
+    "$_lock_tmp/new/ds/resurrect-startup." "$(_lock_base_for "$_lock_tmp/new")"
+  _assert_contains "startup lock: one that cannot be created is not used" "$_lock_fallback" \
+    "$(_lock_base_for "$_lock_tmp/read-only/gone")"
 fi
 IFS=$'\t' read -r -a _lock_paths < <(_resurrect_startup_lock_paths)
 _lock_current=${_lock_paths[0]}

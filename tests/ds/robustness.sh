@@ -333,14 +333,33 @@ export PATH="$_char_ps_bin:$PATH"
 _shell_name >/dev/null
 _shell_name >/dev/null
 export PATH="$_char_old_path"
+# Linux answers from /proc and starts no ps at all.
+_char_ps_calls=1
+[[ ! -r /proc/self/comm ]] || _char_ps_calls=0
 _assert_eq "shell-name memoizes parent lookup across direct calls" \
-  "1" "$(wc -l <"$_char_ps_log" | tr -d ' ')"
+  "$_char_ps_calls" "$(wc -l <"$_char_ps_log" | tr -d ' ')"
+
+# Both ways to look up a process give the same answer.
+_assert_eq "process name matches ps" "$(basename -- "$(ps -p "$$" -o comm= | sed 's/^-//')")" \
+  "$(basename -- "$(_process_name "$$" | sed 's/^-//')")"
+_assert_eq "parent PID matches ps" "$(ps -p "$$" -o ppid= | tr -d ' ')" "$(_parent_pid "$$")"
+_assert_eq "a process that is gone has no name" "" "$(_process_name 999999999)"
+: >"$_char_ps_log"
+_assert_exit "an ancestor is found" 0 "$(
+  # Systems without /proc need the real ps.
+  # shellcheck disable=SC2030 # Only for this lookup.
+  [[ "$_char_ps_calls" != 0 ]] || PATH="$_char_ps_bin:$PATH"
+  _has_ancestor "$PPID" && echo 0 || echo 1
+)"
+_assert_eq "an ancestor is found without ps on Linux" "0" "$(wc -l <"$_char_ps_log" | tr -d ' ')"
+_assert_exit "a stranger is no ancestor" 1 "$(_has_ancestor 999999999 && echo 0 || echo 1)"
 
 # The create path resolves the parent shell once per process even though
 # every call site runs in its own command substitution (subshell writes
 # cannot propagate, so the answer is warmed process-wide instead).
 export MOCK_SESSIONS="" MOCK_DS_MANAGED="" MOCK_DS_OPTION_MANAGED=""
 : >"$_char_ps_log"
+# shellcheck disable=SC2031 # The lookup above kept its PATH to itself.
 export PATH="$_char_ps_bin:$PATH"
 (
   unset DS_SHELL_NAME _DS_SHELL_PARENT_PPID _DS_SHELL_PARENT_NAME
@@ -350,8 +369,8 @@ export PATH="$_char_ps_bin:$PATH"
   _do_session_prepare 0 ""
 )
 export PATH="$_char_old_path"
-_assert_eq "create path runs ps once per process" \
-  "1" "$(wc -l <"$_char_ps_log" | tr -d ' ')"
+_assert_eq "create path runs ps at most once per process" \
+  "$_char_ps_calls" "$(wc -l <"$_char_ps_log" | tr -d ' ')"
 _assert_contains "create path still wires login shell" \
   "tmux set-option -t \$1 default-command exec " "$(_tmux_log)"
 

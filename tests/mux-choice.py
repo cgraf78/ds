@@ -13,7 +13,9 @@ import itertools
 import json
 import os
 import pathlib
+import pty
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -30,6 +32,7 @@ DS = TESTS.parent / "bin" / "ds"
 TMUX = shutil.which("tmux")
 JQ = shutil.which("jq")
 BASH = shutil.which("bash")
+ZSH = shutil.which("zsh")
 
 HERDR = """#!/bin/sh
 printf '%s\\n' "$*" >>"$HOME/herdr.log"
@@ -354,6 +357,82 @@ class MuxChoice(FixtureCase):
         result = self.ds("--target", "")
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("Herdr", result.stderr)
+
+    def test_stop_key_gives_the_terminal_back(self) -> None:
+        """`C-b C-z` stops the tmux client only; no ds may wait behind it."""
+        for name, exists in (("stop-old", True), ("stop-new", False)):
+            with self.subTest(exists=exists):
+                if exists:
+                    self.caller.tmux("new-session", "-d", "-s", name)
+                pid, terminal = pty.fork()
+                if pid == 0:
+                    os.execve(BASH, ["bash", "--norc", "--noprofile", "-i"], self.caller.env)
+                self.addCleanup(os.close, terminal)
+                os.write(terminal, f"ds :{name}\n".encode())
+                self.wait_attached(terminal, name)
+                os.write(terminal, b"\x02\x1a")
+                self.read_until(terminal, b"Stopped")
+                # The shell expands this, so its echo does not count.
+                os.write(terminal, b"echo back-$((40 + 2))\n")
+                self.read_until(terminal, b"back-42")
+                os.write(terminal, b"fg\n")
+                self.wait_attached(terminal, name)
+                os.write(terminal, b"\x02d")
+                self.read_until(terminal, b"detached")
+                os.write(terminal, b"echo status-$?; exit\n")
+                self.read_until(terminal, b"status-0")
+
+    @unittest.skipUnless(ZSH, "zsh is unavailable")
+    def test_stop_key_in_a_zsh_login(self) -> None:
+        """zsh takes over while it still starts, and says what happened."""
+        home = self.caller.home
+        (home / ".zshrc").write_text('PATH="$HOME/bin:$TOOLS"\neval "$(ds init zsh)"\n')
+        login = {"SSH_CONNECTION": "192.0.2.1 1 192.0.2.2 22", "SSH_TTY": "/dev/tty"}
+        env = {**self.caller.env, **login, "DS_SSH_AUTO_ATTACH": "login"}
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.execve(ZSH, ["zsh", "-o", "no_global_rcs", "-l"], env)
+        self.addCleanup(os.close, terminal)
+        self.wait_attached(terminal, "login")
+        os.write(terminal, b"\x02\x1a")
+        self.read_until(terminal, b"the session is stopped; fg returns to it")
+        os.write(terminal, b"echo back-$((40 + 2))\n")
+        self.read_until(terminal, b"back-42")
+        os.write(terminal, b"fg\n")
+        self.wait_attached(terminal, "login")
+
+    def test_renamed_new_session_is_attached(self) -> None:
+        """A tmux hook may rename a session as soon as ds has made it."""
+        self.caller.tmux("set-hook", "-g", "session-created", 'rename-session "#{session_name}-x"')
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.execve(BASH, ["bash", str(DS), ":renamed"], self.caller.env)
+        self.addCleanup(os.close, terminal)
+        self.wait_attached(terminal, "renamed-x")
+        self.assertEqual(self.caller.opened("renamed"), [])
+        self.assertEqual(list((self.caller.home / "t").glob("ds-*/created.*")), [])
+
+    def read_until(self, terminal: int, text: bytes, seconds: float = 15) -> None:
+        """Read a terminal until `text` appears; without a reader its program blocks."""
+        seen, end = b"", time.monotonic() + seconds
+        while text not in seen:
+            if time.monotonic() > end:
+                self.fail(f"no {text!r} in the terminal: {seen[-400:]!r}")
+            if select.select([terminal], [], [], 0.1)[0]:
+                seen += os.read(terminal, 65536)
+
+    def wait_attached(self, terminal: int, name: str) -> None:
+        end = time.monotonic() + 15
+        # A stopped client stays in the list, with a flag.
+        look = (
+            "list-clients",
+            "-F",
+            "#{client_session} #{?#{m:*suspended*,#{client_flags}},stopped,}",
+        )
+        while self.caller.tmux(*look) != name:
+            self.assertLess(time.monotonic(), end, f"{name} has no client")
+            while select.select([terminal], [], [], 0.05)[0]:
+                os.read(terminal, 65536)
 
     def test_wrong_default_is_an_error(self) -> None:
         result = self.ds(":work", DOTFILES_MUX="screen")

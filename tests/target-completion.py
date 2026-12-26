@@ -549,8 +549,21 @@ class CompletionTest(FixtureCase):
         for shell in ("bash", "zsh"):
             with self.subTest(shell=shell):
                 self.assertEqual(
-                    self.complete(shell, ["ds ini\tbash", "ds resu\tbegin"]),
-                    [["init", "bash"], ["resurrect", "begin"]],
+                    self.complete(
+                        shell,
+                        [
+                            "ds ini\tbash",
+                            "ds resu\tbegin",
+                            "ds agent\tstat\t",
+                            "ds agent-link path xy\t",
+                        ],
+                    ),
+                    [
+                        ["init", "bash"],
+                        ["resurrect", "begin"],
+                        ["agent-link", "status"],
+                        ["agent-link", "path", "xy"],
+                    ],
                 )
 
     def test_dynamic_mux_does_not_guess_a_session_inventory(self) -> None:
