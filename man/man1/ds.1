@@ -3,7 +3,7 @@
 ds \- create and attach to local or remote dev sessions
 .SH SYNOPSIS
 .B ds
-.RI [ "--mux tmux|herdr" ]
+.RI [ "--mux tmux|herdr|hc" ]
 .RI [ "host[:session] | :session | [host] --target name" ]
 .br
 .B ds
@@ -40,7 +40,7 @@ ds \- create and attach to local or remote dev sessions
 .IR path ]
 .SH DESCRIPTION
 .B ds
-creates development sessions locally or on remote hosts, in tmux or Herdr.
+creates development sessions locally or on remote hosts, in tmux, Herdr or Herdr Core.
 With no address, attach locally to the default session named
 .BR ds .
 Specify a remote host as
@@ -70,7 +70,7 @@ otherwise.
 The configuration paths below are relative to that directory.
 .SH OPTIONS
 .TP
-.BI --mux " tmux|herdr"
+.BI --mux " tmux|herdr|hc"
 Select the multiplexer explicitly. With
 .BR herdr ,
 the name selects a native Herdr TUI session.
@@ -86,6 +86,16 @@ ET attaches use the same remote shell startup handoff as tmux.
 Herdr commands that inspect the session inventory or verify the current pane require
 .B jq
 on the session host.
+.PP
+With
+.BR hc ,
+the name selects a native Herdr Core session.
+Install hc, hc-tui and Python 3 on the session host.
+The optional
+.B hc-remote
+connection method runs hc-tui locally over its native SSH bridge for ordinary
+attaches. It requires hc on the target and does not refresh the target's ds agent link.
+SSH, autossh and ET require a ds that supports hc on both ends.
 .PP
 .B ds
 uses
@@ -110,6 +120,7 @@ method counts as
 .BR -l ", " --list
 List all sessions on the selected tmux server, including native tmux sessions.
 In Herdr, print the exact names of running native sessions, one per line.
+The hc backend lists running named cores without starting stopped ones.
 Without
 .BR --mux ,
 a note on stderr counts the sessions of the other multiplexer.
@@ -119,6 +130,8 @@ Stop the named session, or the current session when run inside a verified
 multiplexer pane without a name. A remote stop always requires the session name.
 In Herdr, this ends pane processes but
 preserves the saved layout.
+In Herdr Core, stopping ends the programs; kept terminals can obtain new shells
+on the next start.
 .TP
 .B --killall
 Tmux only. Kill only sessions with a session-local ds ownership marker.
@@ -130,7 +143,7 @@ kill it. Interpret
 .I name
 literally, without creating a session or interpreting it as a tmux target
 expression. A separate host can select a remote machine.
-In Herdr the session must be running. Not a
+In Herdr or Herdr Core the session must be running. Not a
 sharing option.
 .TP
 .BI -c ", --connect " method
@@ -142,7 +155,7 @@ Remote
 and
 .B --no-attach
 run the remote ds directly over SSH by default, including on hosts configured
-for autossh, ET or herdr-remote. This avoids replay after a disconnect or
+for autossh, ET, herdr-remote or hc-remote. This avoids replay after a disconnect or
 on a later login.
 With Herdr selected,
 .B herdr-remote
@@ -154,6 +167,11 @@ It supports create-or-attach only. Use ordinary SSH or ET to attach with
 .BR -L ,
 or
 .BR -R .
+.PP
+With Core selected,
+.B hc-remote
+runs hc-tui on the calling machine through its native SSH bridge, preserving the
+remote session name. The same attach and forwarding restrictions apply.
 .TP
 .BI -L ", --forward " local:remote
 Add an SSH local port forward for a remote session.
@@ -175,6 +193,7 @@ Prepare the session without attaching. With
 .BR --target ,
 require an existing session without attaching. Herdr supports only the
 existing-session check, not detached creation with this flag.
+Herdr Core also supports starting a new core without attaching.
 .TP
 .BR -h ", " --help
 Show usage.
@@ -187,10 +206,15 @@ Host-to-connection-method rules. Files are additive and read in order.
 User connection method plugins. A plugin that runs the peer ds with its
 arguments unchanged declares that it can carry
 .B --mux herdr
+or
+.B --mux hc
 by defining
 .B _connect_<method>_supports
 to return success for
-.BR herdr .
+.BR herdr
+or
+.BR hc ,
+respectively.
 A plugin that needs its own route for management can also return success for
 .BR management .
 It must run the command once, return its status and never queue it for a later login.
@@ -260,7 +284,7 @@ instead place a copied command beside
 .SH SSH AGENT LINK
 ds keeps one stable symlink,
 .I ~/.ssh/auth_sock
-by default, aimed at the SSH agent of the newest attached tmux or Herdr client,
+by default, aimed at the SSH agent of the newest attached tmux, Herdr or Core client,
 and hands that link to the multiplexer instead of the client's own socket.
 Before ds starts or attaches a local client it moves the link to the client's
 agent and exports the link for everything it starts; for tmux it also sets the
@@ -310,7 +334,7 @@ client whose agent answers; a local agent that still answers is kept.
 With
 .BR "ds init" ,
 an interactive login on a terminal outside a multiplexer repairs the link in the
-background only when its target no longer answers; a shell inside tmux, Herdr,
+background only when its target no longer answers; a shell inside tmux, Herdr, Herdr Core,
 screen, or Zellij uses the link when its own socket is missing or gone.
 Command sessions never move the link.
 .PP

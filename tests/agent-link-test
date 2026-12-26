@@ -280,6 +280,14 @@ for shell in bash zsh; do
   got=$(HERDR_ENV=1 SSH_AUTH_SOCK="$A2" HISTFILE=/dev/null "${runner[@]}" \
     "$block"$'\n'"$report" 2>/dev/null </dev/null)
   _assert_eq "$shell init: a Herdr pane keeps a live registered agent" "$A2" "$got"
+  got=$(TERM_PROGRAM=ghostty HC_TERMINAL_ID=t1 HC_TERMINAL_SOCKET=/tmp/core.sock \
+    SSH_AUTH_SOCK="$SOCKS/missing" HISTFILE=/dev/null "${runner[@]}" \
+    "$block"$'\n'"$report" 2>/dev/null </dev/null)
+  _assert_eq "$shell init: a Core pane uses the stable link when its agent is missing" "$LINK" "$got"
+  got=$(TERM_PROGRAM=ghostty HC_TERMINAL_ID=t1 HC_TERMINAL_SOCKET=/tmp/core.sock \
+    SSH_AUTH_SOCK="$A2" HISTFILE=/dev/null "${runner[@]}" \
+    "$block"$'\n'"$report" 2>/dev/null </dev/null)
+  _assert_eq "$shell init: a Core pane keeps a deliberate live agent" "$A2" "$got"
   # A pane created before the tmux hook ran holds the link's own target.
   ln -sfn "$A2" "$LINK"
   got=$(TMUX=/tmp/fake,1,0 SSH_AUTH_SOCK="$A2" HISTFILE=/dev/null "${runner[@]}" \

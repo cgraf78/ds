@@ -6,7 +6,7 @@
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey)](#install)
 
 `ds` creates and attaches dev sessions, here or on another host, with one
-command (`ds :dev`, `ds myhost:dev`). It opens tmux, or the Herdr TUI where you
+command (`ds :dev`, `ds myhost:dev`). It opens tmux, the Herdr TUI or Herdr Core with hc-tui where you
 [choose that](#tmux-or-herdr). Ordinary remote use needs `ds` installed on both
 ends. Connection methods and share backends are pluggable.
 
@@ -101,7 +101,7 @@ hostname, so update a client before it reaches newer peers. A current
 client still reaches a peer that predates this syntax (one that cannot
 update, such as an offline host) over SSH and autossh: the remote command
 asks the peer's own parser and sends it the old bare session name.
-`--target` and an explicit `--mux herdr` need a peer that supports them
+`--target` and an explicit `--mux herdr` or `--mux hc` need a peer that supports them
 and fail with an update message otherwise. ET attach and plugins that run
 the peer `ds` from the trailing arguments still need both ends updated.
 Reload the shell integration in open shells after updating.
@@ -122,7 +122,7 @@ default socket outside. They do not scan other sockets.
 ### tmux or Herdr
 
 `ds` uses `--mux` if you give it, otherwise the multiplexer you are inside
-(local commands only), otherwise `DOTFILES_MUX` (`tmux` or `herdr`) of the
+(local commands only), otherwise `DOTFILES_MUX` (`tmux`, `herdr` or `hc`) of the
 machine that holds the session, or tmux if that is not set. It never switches to
 the other one by itself: if it can't do what you asked, it stops and says which
 `--mux` can.
@@ -132,14 +132,14 @@ So the machine that holds a session decides, not the one you call from:
 open the same one. Export `DOTFILES_MUX` there in a file that every login shell
 reads, not only interactive ones: `~/.zprofile` or `~/.zshenv` for Zsh, and
 `~/.bash_profile` for Bash. `ds myhost` starts the same shell there as the one you
-call from, so set it for each shell you use. Values other than `tmux` and `herdr`
+call from, so set it for each shell you use. Values other than `tmux`, `herdr` and `hc`
 are an error.
 
 `ds myhost` needs a current `ds` on the calling machine for this. Over SSH and
 autossh, an older one asks for tmux, or for Herdr if its own `DOTFILES_MUX` says
 so. Over ET it does not pass on an explicit `--mux tmux`.
 
-Both can run at once, so `ds` points to the other one where that helps:
+All three can run at once, so `ds` points to the other ones where that helps:
 
 - Before it creates a session other than `ds`, it checks whether the other
   multiplexer already runs one with that name. If so, it creates nothing and
@@ -150,9 +150,45 @@ Both can run at once, so `ds` points to the other one where that helps:
 An explicit `--mux` skips these checks. So does an `autossh` link that is already
 running: it repeats the command it was started with.
 
-`--killall`, sharing, and `--no-attach` for a new session work with tmux only.
+`--killall` and sharing work with tmux only. `--no-attach` for a new session works
+with tmux and Herdr Core.
 A host that uses the [`herdr-remote`](#optional-local-herdr-client) method counts
 as `--mux herdr`, because that method can do nothing else.
+
+### Herdr Core and hc-tui
+
+```bash
+ds --mux hc :work                  # start or attach to a named Core using hc-tui
+ds --mux hc :work --no-attach      # start the core without a client
+ds --mux hc -l                     # active Core sessions
+ds --mux hc --target work.v2       # attach to a verified running core
+ds --mux hc -k :work               # stop the core and its programs
+ds --mux hc myhost:work -c ssh     # hc-tui runs on the session host
+ds --mux hc myhost:work -c et      # use the persistent ET transport
+ds --mux hc myhost:work -c hc-remote # hc-tui runs on the calling machine
+```
+
+Install [Herdr Core](https://github.com/herdrdev/herdr-core), its `hc` command,
+`hc-tui`, and Python 3 on the session host for local, SSH, autossh and ET
+operations. Both ends of a remote ds connection need a ds version supporting
+`--mux hc`. Set `DOTFILES_MUX=hc` on the destination only if you want this to
+become its default. Core sessions use native `HC_SESSION` names, with `ds` as
+the default. The running session inventory uses Core's state directory and
+owned Unix sockets, without automatically starting any stopped cores.
+`--target NAME --no-attach` checks an existing core; ordinary
+`--no-attach` starts a missing core. Stopping a core ends its programs;
+kept terminals remain pending and can acquire new shells when the core starts.
+From a verified Core terminal an attach to its own session does nothing.
+Detach to open a different local Core session.
+
+`hc-remote` runs hc-tui directly against a named remote Core over its native SSH
+bridge. Install hc-tui on the caller and hc on the destination. This lets the
+local client own the clipboard, images and browser actions. It uses the SSH
+destination and OpenSSH configuration and accepts ordinary attach requests.
+It does not refresh the ds SSH agent link on the remote host, which ordinary
+ds SSH and ET attaches do. Forwarding flags and literal existing-only attaches
+use SSH or ET instead. A host configured with `hc-remote` selects `hc`
+automatically; management continues to use one-shot SSH and remote ds.
 
 ### Herdr TUI
 
@@ -199,7 +235,7 @@ Stock Herdr cannot move an attached client between named sessions from a
 pane. Detach, then run `ds :NAME` from the outer shell. For an SSH or ET
 connection that exits on detach, reconnect with `ds --mux herdr HOST:NAME`.
 
-`ds init` serves both.
+`ds init` serves all three backends.
 
 Remote `-l`, `-k`, `--killall`, and `--no-attach` run the peer's `ds` directly
 over SSH by default. This keeps a later login from picking up a management
@@ -355,16 +391,16 @@ outside tmux within those minutes, but not after.
 
 ## SSH Agent Link
 
-A tmux or Herdr session outlives the connection that started it, and each pane
+A tmux, Herdr or Herdr Core session outlives the connection that started it, and each pane
 keeps the `SSH_AUTH_SOCK` it was created with. A forwarded agent socket stops
 working when its connection ends; a remote terminal server can even keep the
 socket listening while every request hangs, so `ssh` and `git` stall instead of
 failing. `ds` keeps one stable symlink, `~/.ssh/auth_sock` by default, aimed at
 the agent of the newest attached client, and hands the link (not the client's
-own socket) to tmux and Herdr.
+own socket) to the multiplexer.
 
-- **Attaching moves the link.** Before `ds` starts or attaches a local tmux or
-  Herdr client, including auto-attach after an `ssh` or `et` login and the peer
+- **Attaching moves the link.** Before `ds` starts or attaches a local tmux,
+  Herdr or Core client, including auto-attach after an `ssh` or `et` login and the peer
   `ds` behind `ds host:session`, it points the link at that client's agent and
   exports the link for everything it starts. For tmux it also sets the link in
   the server's global environment and in every session. A Herdr server that
@@ -402,7 +438,7 @@ own socket) to tmux and Herdr.
   never attaches, a command session (`ssh host cmd`, scp, rsync, an `et
   --command` session with `NO_MUX`), and a non-interactive shell never move it.
 
-- **Panes.** In an interactive shell inside tmux, Herdr, screen, or Zellij,
+- **Panes.** In an interactive shell inside tmux, Herdr, Herdr Core, screen, or Zellij,
   `ds init` switches to the link when the inherited socket is missing or gone.
   A live agent chosen on purpose (`ssh-agent zsh`, or the agent Herdr registers
   for `herdr --remote`) is kept. No process is started.
@@ -469,13 +505,13 @@ carries the fallback for peers that predate host-first addresses; the
 trailing arguments are always the current syntax. They name a multiplexer only
 when the user did; without one, the peer `ds` applies its own default, so do not
 set `DOTFILES_MUX` for it. A plugin that delivers the arguments unchanged can
-carry `--mux herdr` and declares that with a capability function:
+carry `--mux herdr` or `--mux hc` and declares that with a capability function:
 
 ```bash
-_connect_mymethod_supports() { [[ "$1" == herdr ]]; }
+_connect_mymethod_supports() { [[ "$1" == herdr || "$1" == hc ]]; }
 ```
 
-Without it, an explicit `--mux herdr` attach for that method fails before
+Without the relevant capability, an explicit Herdr or Core attach for that method fails before
 connecting.
 `ds` checks this by loading the plugin once more in a subshell, so keep its
 top-level code to definitions. The `autossh` and `et` names need no
@@ -486,7 +522,7 @@ By default, management uses the host name directly as an SSH destination.
 If a plugin needs its own route to the peer, it can return success for
 `_connect_<method>_supports management` to handle these commands itself.
 It must run the command once, return its status, and never queue it for
-a later login. Handling Herdr management requires both capabilities.
+a later login. Handling Herdr or Core management requires both capabilities.
 Return 1 for unsupported features, including unknown names. Other nonzero
 statuses from the management check abort the command before connecting.
 
@@ -497,6 +533,7 @@ statuses from the management check abort the command before connecting.
 | `autossh` | Auto-reconnecting SSH |
 | `et` | Eternal Terminal (persistent connection) |
 | `herdr-remote` | Local Herdr client over OpenSSH, with Herdr selected |
+| `hc-remote` | Local hc-tui client over OpenSSH, with Herdr Core selected |
 
 When `termnav` is on `PATH`, an attach through the built-in `ssh` method without
 `--mux herdr` uses `termnav ssh` to preserve navigation back through the connection.
