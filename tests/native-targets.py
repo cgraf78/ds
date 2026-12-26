@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 
-from fixture_processes import FixtureCase, run_tests, stop_tmux
+from fixture_processes import FixtureCase, discard, run, run_tests, stop_tmux
 
 DS = pathlib.Path(__file__).resolve().parents[1] / "bin" / "ds"
 TMUX = shutil.which("tmux")
@@ -18,9 +18,8 @@ TMUX = shutil.which("tmux")
 @unittest.skipUnless(TMUX, "tmux is unavailable")
 class NativeTargets(FixtureCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="ds-native-", dir="/tmp")
-        self.addCleanup(self.tmp.cleanup)
-        root = pathlib.Path(self.tmp.name)
+        self.root = root = pathlib.Path(tempfile.mkdtemp(prefix="ds-native-", dir="/tmp"))
+        self.addCleanup(discard, root)
         for folder in ("home", "config", "state", "runtime", "data", "cache", "bin", "plugins"):
             (root / folder).mkdir()
         self.socket = root / "sock"
@@ -176,14 +175,7 @@ real_tmux "$@"
                 self.assertEqual(result.stdout, f"stopped {name}\n")
 
     def run_command(self, args, check=True, **env):
-        result = subprocess.run(
-            args,
-            env={**self.env, **env},
-            capture_output=True,
-            encoding="utf-8",
-            timeout=12,
-            check=False,
-        )
+        result = run(args, env={**self.env, **env}, encoding="utf-8", timeout=12)
         if check:
             self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))
         return result
@@ -204,7 +196,7 @@ real_tmux "$@"
         return self.tmux("list-sessions", "-F", "#{session_name}", check=False).stdout.splitlines()
 
     def stub(self, name, script):
-        command = pathlib.Path(self.tmp.name) / "bin" / name
+        command = self.root / "bin" / name
         command.write_text(f"#!/bin/sh\n{script}\n")
         command.chmod(0o700)
 
@@ -237,7 +229,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
     def test_remote_et_keeps_a_literal_name_in_one_argument(self):
         plugins = pathlib.Path(self.env["DS_LIB_DIR"])
         shutil.copyfile(DS.parents[1] / "lib/plugins/connect-et.sh", plugins / "connect-et.sh")
-        argv = pathlib.Path(self.tmp.name) / "handoff"
+        argv = self.root / "handoff"
         self.stub("ssh", 'cat > "$PROBE_HANDOFF"')
         self.stub("et", 'printf "%s\\n" "$@"')
         result = self.ds("--target", "@work space", "fixture", "-c", "et", PROBE_HANDOFF=str(argv))
@@ -247,7 +239,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
     def test_remote_et_hands_off_an_explicitly_local_address(self):
         plugins = pathlib.Path(self.env["DS_LIB_DIR"])
         shutil.copyfile(DS.parents[1] / "lib/plugins/connect-et.sh", plugins / "connect-et.sh")
-        argv = pathlib.Path(self.tmp.name) / "handoff"
+        argv = self.root / "handoff"
         self.stub("ssh", 'cat > "$PROBE_HANDOFF"')
         self.stub("et", 'printf "%s\\n" "$@"')
         result = self.ds("fixture:work", "-c", "et", PROBE_HANDOFF=str(argv))
@@ -357,7 +349,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
         self.create("native")
         self.tmux("set-option", "-g", "@ds_managed", "1")
         self.tmux("set-option", "-g", "@ds_shell", "bash")
-        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        snapshot = self.root / "snapshot"
         snapshot.touch()
         self.ds("resurrect", "save", snapshot, LANG="C.UTF-8")
         self.assertEqual(snapshot.read_text(), "")
@@ -365,7 +357,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
     def test_resurrect_targets_the_id_of_a_literal_name(self):
         ordinary = self.create("ordinary")
         literal = self.create(ordinary)
-        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        snapshot = self.root / "snapshot"
         snapshot.write_text(f"ds-v1\t{ordinary}\tbash\n")
         self.ds("resurrect", "restore", snapshot, LANG="C.UTF-8")
         self.assertEqual(self.tmux("show-options", "-qv", "-t", ordinary, "@ds_managed").stdout, "")
@@ -375,7 +367,7 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
 
     def test_resurrect_does_not_finish_a_replacement_servers_restore(self):
         target = self.create("ordinary")
-        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        snapshot = self.root / "snapshot"
         snapshot.write_text("ds-v1\tordinary\tbash\n")
         result = self.ds("resurrect", "restore", snapshot, PROBE_RACE="setup-restart", check=False)
         self.assertNotEqual(result.returncode, 0)

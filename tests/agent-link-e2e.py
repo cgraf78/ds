@@ -236,7 +236,9 @@ class Fixture:
             "#!/bin/sh\n"
             f"export HOME={self.home} TMPDIR={self.root / 'tmp'}\n"
             f"export PATH={shlex.quote(self.path)}\n"
-            "unset TMUX TMUX_PANE BASH_ENV ENV ZDOTDIR\n"
+            # sshd starts this with the account's own shell, whose login files may
+            # choose Herdr as this machine's default.
+            "unset TMUX TMUX_PANE BASH_ENV ENV ZDOTDIR DOTFILES_MUX\n"
             'cd "$HOME" || exit 1\n'
             'if [ -n "$SSH_ORIGINAL_COMMAND" ]; then exec /bin/sh -c "$SSH_ORIGINAL_COMMAND"; fi\n'
             # System-wide zsh rc files differ by distribution (and some run an
