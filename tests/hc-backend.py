@@ -8,6 +8,7 @@ import pty
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -90,10 +91,15 @@ class CoreBackend(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.home)
         self.bin = self.home / "bin"
         self.bin.mkdir()
+        # The host supplies Bash 4+ and Python 3. Preserve those exact tools
+        # on macOS too, where the system Bash is 3.2.
+        bash = shutil.which("bash")
+        (self.bin / "bash").symlink_to(bash)
+        (self.bin / "python3").symlink_to(sys.executable)
         self.env = {
             "HOME": str(self.home),
             "PATH": f"{self.bin}:{TOOLS}",
-            "SHELL": shutil.which("bash"),
+            "SHELL": bash,
             "DS_SHELL_NAME": "bash",
             "DS_AGENT_LINK": "off",
             "TERM": "xterm",
