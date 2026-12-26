@@ -43,6 +43,7 @@ class NativeTargets(FixtureCase):
         shim = root / "bin" / "tmux"
         shim.write_text(
             """#!/bin/sh
+unset PROBE_LOG # The shells in the sessions start programs of their own.
 real_tmux() { "$PROBE_TMUX" -S "$PROBE_SOCKET" -f /dev/null "$@"; }
 if [ "${PROBE_RACE:-}" = create ] && [ "$1" = new-session ]; then
   real_tmux new-session -d -s "$4" -n native 'exec cat' || exit
@@ -349,6 +350,85 @@ _share_current_record() { printf '%s\toriginal\n' "$PROBE_SHARE_IDENTITY"; }
         result = self.ds(":fresh", "--no-attach", PROBE_RACE="setup-restart", check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("session 'fresh' disappeared during setup", result.stderr)
+
+    def test_a_command_list_stops_at_its_first_failure(self):
+        target = self.create("listed")
+        script = """. "$1"
+        identity=$(_tmux_session_identity "$2") || exit 9
+        guard() { _tmux_guard "$identity" "$@" 2>/dev/null; echo "$?"; }
+        guard set-option -t "$2" @first ';' "$_DS_TMUX_THEN" set-option -t "$2" @second $'a\\nb; c'
+        guard set-option -t "$2" @third 1 "$_DS_TMUX_THEN" set-option -t "$2" no-such-option 1 \\
+          "$_DS_TMUX_THEN" set-option -t "$2" @fourth 1
+        """
+        result = self.run_command(["bash", "-c", script, "bash", DS, target], DS_SOURCED="1")
+        self.assertEqual(result.stdout.splitlines(), ["0", "1"])
+        options = {
+            name: self.tmux("show-options", "-qv", "-t", target, name).stdout
+            for name in ("@first", "@second", "@third", "@fourth")
+        }
+        self.assertEqual(
+            options, {"@first": ";\n", "@second": "a\nb; c\n", "@third": "1\n", "@fourth": ""}
+        )
+
+    def test_plugins_are_found_next_to_ds(self):
+        # A folder of its own, since the plugin tells that it was loaded.
+        home = self.root / "home"
+        tree = home / "a tree"
+        (tree / "bin").mkdir(parents=True)
+        (tree / "lib" / "plugins").mkdir(parents=True)
+        shutil.copy(DS, tree / "bin" / "ds")
+        (tree / "lib" / "plugins" / "share-probe.sh").write_text("echo loaded\n")
+        (home / "links").mkdir()
+        (home / "links" / "relative").symlink_to("../a tree/bin/ds")
+        (home / "links" / "absolute").symlink_to(tree / "bin" / "ds")
+        (tree / "bin" / "sibling").symlink_to("ds")
+        for folder, command in (
+            (home, "a tree/bin/ds"),
+            (tree, "bin/ds"),
+            (tree / "bin", "./ds"),
+            (tree / "bin", "sibling"),
+            (home / "links", "./relative"),
+            (home, "links/relative"),
+            (home, str(home / "links" / "relative")),
+            (home, "links/absolute"),
+        ):
+            with self.subTest(folder=folder.name, command=command):
+                # bash finds a bare name in the working folder, as `bash ds` does.
+                script = 'cd "$1" && exec bash "$2" --mux tmux -l'
+                result = self.run_command(
+                    ["bash", "-c", script, "bash", folder, command],
+                    DS_LIB_DIR="",
+                    CDPATH=".",
+                )
+                self.assertEqual(result.stdout.splitlines()[0], "loaded")
+
+    def test_a_start_runs_few_programs(self):
+        # Each one costs 12 to 18 ms on macOS, in front of every session.
+        log = self.root / "programs"
+        for name in ("basename", "chmod", "date", "dirname", "hostname", "id", "mkdir", "gnumkdir",
+                     "readlink", "rmdir", "stat", "uname"):  # fmt: skip
+            if real := shutil.which(name, path=os.environ["PATH"]):
+                self.stub(name, f'echo {name} >>"${{PROBE_LOG:-/dev/null}}"\nexec "{real}" "$@"')
+        link = self.root / "home" / "ds"
+        link.symlink_to(DS)
+        bash_5 = self.run_command(["bash", "-c", "echo $((BASH_VERSINFO[0] >= 5))"]).stdout == "1\n"
+
+        def programs(session, command=DS):
+            log.write_text("")
+            # Without a given folder, ds looks for its plugins next to itself.
+            self.run_command([command, "--no-attach", session], DS_LIB_DIR="", PROBE_LOG=str(log))
+            names = [name.removeprefix("gnu") for name in log.read_text().split()]
+            return {name: names.count(name) for name in sorted(set(names))}
+
+        # Minimal systems have no hostname, and Bash before 5 has no clock.
+        once = {"hostname" if shutil.which("hostname") else "uname": 1}
+        if not bash_5:
+            once["date"] = 1
+        # The first one makes the folders of ds, the second finds them.
+        self.assertEqual(programs(":first"), {"chmod": 2, **once, "mkdir": 7, "rmdir": 1})
+        self.assertEqual(programs(":second"), {"chmod": 2, **once, "mkdir": 5, "rmdir": 1})
+        self.assertEqual(programs(":second"), {"chmod": 1})
+        self.assertEqual(programs(":second", command=link), {"chmod": 1, "readlink": 1})
 
     def test_leftover_profile_files_and_dashes_have_no_meaning(self):
         config = pathlib.Path(self.env["XDG_CONFIG_HOME"]) / "ds"

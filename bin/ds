@@ -59,14 +59,18 @@ if [[ -z "${DS_LIB_DIR:-}" ]]; then
   _ds_self="$0"
   if [[ -L "$_ds_self" ]]; then
     # readlink -f isn't portable (macOS); resolve one level which is enough
-    _ds_self="$(cd "$(dirname "$_ds_self")" && readlink "$(basename "$_ds_self")")"
+    [[ "$_ds_self" == */* ]] || _ds_self="./$_ds_self"
+    _ds_link_dir="${_ds_self%/*}/"
+    _ds_self="$(readlink "$_ds_self")"
     # Handle relative symlink targets
-    [[ "$_ds_self" != /* ]] && _ds_self="$(cd "$(dirname "$0")" && cd "$(dirname "$_ds_self")" && pwd)/$(basename "$_ds_self")"
+    [[ "$_ds_self" == /* ]] || _ds_self="$_ds_link_dir$_ds_self"
+    unset _ds_link_dir
   fi
+  [[ "$_ds_self" == */* ]] || _ds_self="./$_ds_self"
   _ds_lib_dir=""
-  if _ds_lib_dir="$(cd "$(dirname "$_ds_self")/../lib/ds/plugins" 2>/dev/null && pwd)"; then
+  if _ds_lib_dir="$(CDPATH='' cd "${_ds_self%/*}/../lib/ds/plugins" 2>/dev/null && pwd)"; then
     DS_LIB_DIR="$_ds_lib_dir"
-  elif _ds_lib_dir="$(cd "$(dirname "$_ds_self")/../lib/plugins" 2>/dev/null && pwd)"; then
+  elif _ds_lib_dir="$(CDPATH='' cd "${_ds_self%/*}/../lib/plugins" 2>/dev/null && pwd)"; then
     DS_LIB_DIR="$_ds_lib_dir"
   else
     DS_LIB_DIR=""
@@ -1292,7 +1296,8 @@ lookup_host() {
 # --- State helpers ---
 
 _ensure_state_dir() {
-  mkdir -p "$DS_STATE_DIR"
+  # Every ds comes through here, so an existing folder costs one program.
+  [[ -d "$DS_STATE_DIR" ]] || mkdir -p "$DS_STATE_DIR"
   chmod 700 "$DS_STATE_DIR" 2>/dev/null || true
 }
 
@@ -1424,8 +1429,13 @@ _tmux_on_session() {
   _tmux_guard "$identity" "$verb" -t "$id"
 }
 
+# An argument that separates two tmux commands. Not a plain semicolon: a user's
+# format could be one.
+_DS_TMUX_THEN=$'\t;\t'
+
 # Quote a tmux command as argv, so a login command or user status format
 # stays one argument when the server parses the guarded command string.
+# After a command that fails, tmux runs no later one and the guard fails.
 _tmux_guard() {
   local identity="$1" format="$_DS_TMUX_GENERATION_FORMAT" command="" sep="" arg
   local -a args=(if-shell -F)
@@ -1437,7 +1447,9 @@ _tmux_guard() {
     return 1
   fi
   for arg; do
-    if [[ ! "$arg" =~ ^[a-zA-Z0-9_@.:+-]+$ ]]; then
+    if [[ "$arg" == "$_DS_TMUX_THEN" ]]; then
+      arg=";"
+    elif [[ ! "$arg" =~ ^[a-zA-Z0-9_@.:+-]+$ ]]; then
       arg=$(_posix_shell_literal "$arg")
     fi
     command+="$sep$arg"
@@ -1452,7 +1464,7 @@ _tmux_edit() {
   if [[ -n "${_ds_edit_identity:-}" ]]; then
     _tmux_guard "$_ds_edit_identity" "$@"
   else
-    tmux "$@"
+    tmux "${@/#"$_DS_TMUX_THEN"/;}"
   fi
 }
 
@@ -1630,11 +1642,13 @@ _reconcile_ds_session() {
   local session="$1" session_id="$2" shell="$3" _ds_edit_identity="${4:-}"
 
   [[ "$shell" =~ ^[A-Za-z0-9._+-]+$ ]] || return 1
-  _tmux_edit set-environment -t "$session" DS_MANAGED 1 || return 1
-  _tmux_edit set-environment -t "$session" DS_SHELL_NAME "$shell" || return 1
-  _tmux_edit set-option -t "$session" @ds_managed 1 || return 1
-  _tmux_edit set-option -t "$session" @ds_shell "$shell" || return 1
-  _tmux_edit set-option -t "$session" default-command \
+  # One client for all five. The labels stay apart: their values come from the
+  # user, and one that tmux refuses must not cost the session its owner mark.
+  _tmux_edit set-environment -t "$session" DS_MANAGED 1 \
+    "$_DS_TMUX_THEN" set-environment -t "$session" DS_SHELL_NAME "$shell" \
+    "$_DS_TMUX_THEN" set-option -t "$session" @ds_managed 1 \
+    "$_DS_TMUX_THEN" set-option -t "$session" @ds_shell "$shell" \
+    "$_DS_TMUX_THEN" set-option -t "$session" default-command \
     "$(_shell_login_cmd_for "$shell")" || return 1
   _set_status_labels "$session" || return 1
   _tmux_edit set-option -t "$session_id" @ds_status_labels_version \
@@ -1642,7 +1656,12 @@ _reconcile_ds_session() {
 }
 
 _epoch_seconds() {
-  date +%s
+  # Before Bash 5 this is an ordinary variable, which could be inherited.
+  if ((BASH_VERSINFO[0] >= 5)); then
+    printf '%s\n' "$EPOCHSECONDS"
+  else
+    date +%s
+  fi
 }
 
 _session_option_set() {
@@ -2336,7 +2355,7 @@ _startup_lock_base() {
 
 _startup_lock_paths() {
   local base generation now offset separator=""
-  base=$(_startup_lock_base) || return 1
+  base=${1:-$(_startup_lock_base)} || return 1
   now=$(_epoch_seconds) || return 1
   [[ "$now" =~ ^[0-9]+$ ]] || return 1
   generation=$((now / 10))
@@ -2347,22 +2366,21 @@ _startup_lock_paths() {
   printf '\n'
 }
 
+# $2 is the base that the caller already has: finding it starts programs.
 _acquire_startup_lock_with_attempts() {
-  local max_attempts="$1"
-  local attempts=0 lock locks owner path root token
-  root=$(_startup_lock_base) || return 1
-  root=${root%/*}
+  local max_attempts="$1" base="${2:-}"
+  local attempts=0 lock locks path root token
+  [[ -n "$base" ]] || base=$(_startup_lock_base) || return 1
+  root=${base%/*}
   [[ ! -L "$root" ]] || return 1
-  (umask 077 && mkdir -p "$root") || return 1
-  [[ -d "$root" && ! -L "$root" ]] || return 1
-  owner=$(stat -c '%u' "$root" 2>/dev/null ||
-    stat -f '%u' "$root" 2>/dev/null) || return 1
-  [[ "$owner" == "$(id -u)" ]] || return 1
+  [[ -d "$root" ]] || (umask 077 && mkdir -p "$root") || return 1
+  [[ -d "$root" && ! -L "$root" && -O "$root" ]] || return 1
   chmod 0700 "$root" || return 1
 
   while ((attempts < max_attempts)); do
-    IFS=$'\t' read -r -a locks < <(_startup_lock_paths) || return 1
+    IFS=$'\t' read -r -a locks < <(_startup_lock_paths "$base") || return 1
     token=""
+    # One mkdir for all could not tell a loser which folders are its own.
     for path in "${locks[@]}"; do
       if _mkdir_lock -m 0700 "$path" 2>/dev/null; then
         if [[ -n "$token" ]]; then
@@ -2387,27 +2405,25 @@ _acquire_startup_lock_with_attempts() {
 }
 
 _acquire_startup_lock() {
-  _acquire_startup_lock_with_attempts 600
+  _acquire_startup_lock_with_attempts 600 "${1:-}"
 }
 
 _release_startup_lock() {
-  local token="$1" lock rc=0
+  local token="$1"
   local locks=()
   [[ -n "$token" ]] || return 0
   IFS=$'\t' read -r -a locks <<<"$token"
-  for lock in "${locks[@]}"; do
-    rmdir "$lock" 2>/dev/null || rc=1
-  done
-  return "$rc"
+  # It goes on after a folder that is gone, and then fails.
+  rmdir "${locks[@]}" 2>/dev/null || return 1
 }
 
-# Create or finish session $SESSION under the lock, and write its identity to
-# file $1. The caller attaches: a client started here could not replace the ds
-# that waits for this subshell. A pipe would not do, because a tmux server that
-# starts here inherits it and keeps it open.
+# Create or finish session $SESSION under the lock with base $2, and write its
+# identity to file $1. The caller attaches: a client started here could not
+# replace the ds that waits for this subshell. A pipe would not do, because a
+# tmux server that starts here inherits it and keeps it open.
 _do_session_with_startup_lock() (
   local lock sessions row
-  lock=$(_acquire_startup_lock) || return 1
+  lock=$(_acquire_startup_lock "${2:-}") || return 1
   trap '_release_startup_lock "$lock" >/dev/null 2>&1 || true' EXIT
 
   # Requery after acquiring the host-scoped lock: another ds caller may
@@ -2426,7 +2442,7 @@ _do_session_with_startup_lock() (
 )
 
 _do_session() {
-  local identity="" row sessions target_identity="" created
+  local identity="" row sessions target_identity="" created lock_base
   sessions=$(_tmux_sessions) || sessions=""
   row=$(_tmux_find_session "$SESSION" "$sessions") || row=""
   if [[ "$TARGET_LITERAL" == 1 ]]; then
@@ -2439,9 +2455,9 @@ _do_session() {
     IFS=$'\t' read -r identity _ <<<"$row"
     if [[ -z "$identity" ]]; then
       # Next to the lock, in a folder that only this user can read.
-      created=$(_startup_lock_base) || return 1
-      created="${created%/*}/created.$$"
-      _do_session_with_startup_lock "$created" || return
+      lock_base=$(_startup_lock_base) || return 1
+      created="${lock_base%/*}/created.$$"
+      _do_session_with_startup_lock "$created" "$lock_base" || return
       { IFS= read -r target_identity <"$created"; } 2>/dev/null || return 0
       rm -f -- "$created"
       _attach "$target_identity"
