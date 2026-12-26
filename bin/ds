@@ -187,6 +187,32 @@ _is_shell_name() {
   return 1
 }
 
+# Print the command name of process $1. `ps` scans the whole process table
+# (more than 100 ms on a loaded host), so ask it only where there is no /proc.
+_process_name() {
+  local name
+  if { IFS= read -r name <"/proc/$1/comm"; } 2>/dev/null; then
+    printf '%s\n' "$name"
+    return
+  fi
+  ps -p "$1" -o comm= 2>/dev/null
+}
+
+# Print the parent PID of process $1.
+_parent_pid() {
+  local pid="$1" stat rest
+  if { IFS= read -r stat <"/proc/$pid/stat"; } 2>/dev/null; then
+    rest="${stat##*) }"
+    read -r _ rest _ <<<"$rest"
+    # A line break in the process name cuts the line short.
+    if [[ "$rest" =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$rest"
+      return
+    fi
+  fi
+  ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' '
+}
+
 # Name the shell to use here and on a remote host: the one that started ds,
 # or the login shell when another program did. That includes a script that ps
 # names after its file.
@@ -195,13 +221,12 @@ _shell_name() {
   local parent=""
 
   if [[ -z "$shell" ]] && command -v ps >/dev/null 2>&1; then
-    # `ps` scans the whole process table (~85ms on a loaded host), so share
-    # one lookup per parent PID. This memo only short-circuits repeated
+    # Share one lookup per parent PID. This memo only short-circuits repeated
     # direct calls: subshell results cannot propagate back to the parent.
     if [[ "${_DS_SHELL_PARENT_PPID:-}" == "$PPID" ]]; then
       parent="${_DS_SHELL_PARENT_NAME:-}"
     else
-      parent="$(ps -p "$PPID" -o comm= 2>/dev/null || true)"
+      parent="$(_process_name "$PPID" || true)"
       parent="${parent##*/}"
       parent="${parent#-}"
       _DS_SHELL_PARENT_PPID=$PPID
@@ -221,10 +246,6 @@ _shell_name() {
   else
     printf 'bash\n'
   fi
-}
-
-_shell_path() {
-  _shell_path_for "$(_shell_name)"
 }
 
 _shell_path_for() {
@@ -498,6 +519,11 @@ INIT_EOF
   printf '    if [[ "$_ds_status" == 0 || "$_ds_status" == 129 ]]; then\n        %s\n    fi\n' "$close"
   cat <<'INIT_EOF'
     export _DS_LOGIN_FAILED=1
+    # Only zsh gets here: Bash has no job control while it starts.
+    if [[ "$(kill -l "$_ds_status" 2>/dev/null)" == TSTP ]]; then
+        printf 'ds: the session is stopped; fg returns to it\n' >&2
+        return
+    fi
     if [[ -t 1 ]]; then
         [[ -z "$_ds_modes" ]] || command stty "$_ds_modes" 2>/dev/null || :
         printf '\033[?%s' 1047l 1000l 1002l 1003l 1004l 1006l 1015l 1l 2004l 2026l 2031l 7h 25h
@@ -699,7 +725,8 @@ _agent_link_host() {
 # for up to two seconds), and recovery from a holder that was killed (same
 # host and its PID is gone, or the lock is old). Breaking a stale lock is
 # serialized by a second lock and re-checks the holder under it, so a lock
-# another caller has just taken is never removed.
+# another caller has just taken is never removed. Fails at once where nobody
+# can take the lock, such as in a read-only state folder or on a full disk.
 _agent_link_lock() {
   local lock holder attempt=0 seen
   lock=$(_agent_link_state_file lock)
@@ -709,7 +736,17 @@ _agent_link_lock() {
       if { printf '%s\t%s\t%s\n' "$(_agent_link_host)" "$$" "$(_epoch_seconds)" >"$holder"; } 2>/dev/null; then
         return 0
       fi
-      continue
+      # Without its record the lock would block everybody for a minute. It is
+      # gone only if somebody took it for a stale one.
+      [[ -d "$lock" ]] || continue
+      rm -f -- "$holder" 2>/dev/null
+      rmdir -- "$lock" 2>/dev/null
+      return 1
+    fi
+    # Nobody holds it: released just now, or impossible to create.
+    if [[ ! -d "$lock" ]]; then
+      _mkdir_lock -m 700 -- "$lock.try.$$" 2>/dev/null || [[ -d "$lock.try.$$" ]] || return 1
+      rmdir -- "$lock.try.$$" 2>/dev/null
     fi
     seen=""
     { IFS= read -r seen <"$holder"; } 2>/dev/null || seen=""
@@ -928,8 +965,8 @@ _agent_link_process_sock() {
   printf '%s\n' "${BASH_REMATCH[2]}"
 }
 
-# The client PID $1 and up to five ancestors: ds may start the client from a
-# subshell, so the ds process is not always the direct parent.
+# The client PID $1 and up to five ancestors. ds becomes the tmux client, but
+# one that could not note its new session starts the client from a subshell.
 _agent_link_lineage() {
   local pid="$1" out="" i
   for ((i = 0; i < 6; i++)); do
@@ -937,20 +974,9 @@ _agent_link_lineage() {
       break
     fi
     out+="$pid "
-    pid=$(_agent_link_parent_pid "$pid")
+    pid=$(_parent_pid "$pid")
   done
   printf '%s\n' "$out"
-}
-
-_agent_link_parent_pid() {
-  local pid="$1" stat rest
-  if [[ -r "/proc/$pid/stat" ]] && IFS= read -r stat <"/proc/$pid/stat"; then
-    rest="${stat##*) }"
-    read -r _ rest _ <<<"$rest"
-    printf '%s\n' "$rest"
-    return
-  fi
-  ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' '
 }
 
 # Hand the link to this tmux server: its global environment and every
@@ -1351,10 +1377,16 @@ _share_reset_stubs() {
 # --- Tmux helpers ---
 
 # Attach by ID on the resolved server instance, or switch if already in tmux.
+# Nothing may follow an attach: outside tmux, the client replaces this process.
+# `C-b C-z` stops only the client, and an interactive shell would not get the
+# terminal back from a ds that waits for it. Where no such shell started ds, as
+# in a Bash login or a remote command, nothing can take over, with or without ds.
 _attach() {
   if [[ -n "${TMUX:-}" ]]; then
     _tmux_on_session "$1" switch-client
   else
+    # shellcheck disable=SC2034 # Read by _tmux_guard.
+    local _ds_tmux_exec="${_DS_STANDALONE:+exec}"
     _tmux_on_session "$1" attach-session
   fi
 }
@@ -1425,7 +1457,8 @@ _tmux_guard() {
     command+="$sep$arg"
     sep=" "
   done
-  tmux "${args[@]}" "#{==:$format,$identity}" \
+  # Unquoted: without a value there is no word.
+  ${_ds_tmux_exec:-} tmux "${args[@]}" "#{==:$format,$identity}" \
     "$command" "run-shell 'exit 1'"
 }
 
@@ -2125,14 +2158,13 @@ _herdr_require_active() {
 }
 
 # Prove that the current command descends from the pane's shell. Herdr can
-# omit the TTY in process-info, even for a live pane. BSD and Linux ps both
-# expose the parent PID without relying on the terminal name's spelling.
+# omit the TTY in process-info, even for a live pane. Parent PIDs do not
+# rely on the terminal name's spelling.
 _has_ancestor() {
   local ancestor="$1" pid=$$ parent i
   for ((i = 0; i < 16; i++)); do
-    parent=$(ps -o ppid= -p "$pid" 2>/dev/null) || return 1
-    [[ "$parent" =~ ^[[:space:]]*([1-9][0-9]*)[[:space:]]*$ ]] || return 1
-    parent="${BASH_REMATCH[1]}"
+    parent=$(_parent_pid "$pid") || return 1
+    [[ "$parent" =~ ^[1-9][0-9]*$ ]] || return 1
     [[ "$parent" != 1 && "$parent" != "$pid" ]] || return 1
     [[ "$parent" != "$ancestor" ]] || return 0
     pid="$parent"
@@ -2463,16 +2495,18 @@ _resurrect_startup_lock_base() {
   local host root tmp
   host=$(_resurrect_hostname) || return 1
   host="${host//[^A-Za-z0-9._-]/_}"
-  case "${XDG_RUNTIME_DIR:-}" in
-    /*)
-      root="${XDG_RUNTIME_DIR%/}/ds"
-      ;;
-    *)
-      tmp=${TMPDIR:-/tmp}
-      [[ "$tmp" == /* ]] || tmp=/tmp
-      root="${tmp%/}/ds-$(id -u)"
-      ;;
-  esac
+  root="${XDG_RUNTIME_DIR:-}"
+  if [[ "$root" == /* && ! -d "$root" && "$EUID" != 0 ]]; then
+    (umask 077 && mkdir -p -- "$root") 2>/dev/null || :
+  fi
+  # It can name another user's folder (after su or sudo), or one that is gone.
+  if [[ "$root" == /* && -d "$root" && -O "$root" && -w "$root" ]]; then
+    root="${root%/}/ds"
+  else
+    tmp=${TMPDIR:-/tmp}
+    [[ "$tmp" == /* ]] || tmp=/tmp
+    root="${tmp%/}/ds-$(id -u)"
+  fi
   printf '%s/resurrect-startup.%s\n' "$root" "$host"
 }
 
@@ -2543,6 +2577,10 @@ _release_resurrect_startup_lock() {
   return "$rc"
 }
 
+# Create or finish session $SESSION under the lock, and write its identity to
+# file $1. The caller attaches: a client started here could not replace the ds
+# that waits for this subshell. A pipe would not do, because a tmux server that
+# starts here inherits it and keeps it open.
 _do_session_with_startup_lock() (
   local lock server_start sessions row startup_restore=detect
   lock=$(_acquire_resurrect_startup_lock) || return 1
@@ -2565,11 +2603,15 @@ _do_session_with_startup_lock() (
   # Do not hold startup coordination across an interactive attachment.
   _release_resurrect_startup_lock "$lock" || return
   trap - EXIT
-  [[ "$DS_NO_ATTACH" == 1 ]] || _attach "$target_identity"
+  [[ "$DS_NO_ATTACH" != 1 ]] || return 0
+  { printf '%s\n' "$target_identity" >"$1"; } 2>/dev/null && return
+  # A full disk leaves an empty file.
+  rm -f -- "$1" 2>/dev/null
+  _attach "$target_identity"
 )
 
 _do_session() {
-  local identity="" marker="" row sessions target_identity=""
+  local identity="" marker="" row sessions target_identity="" created
   sessions=$(_tmux_sessions) || sessions=""
   row=$(_tmux_find_session "$SESSION" "$sessions") || row=""
   if [[ "$TARGET_LITERAL" == 1 ]]; then
@@ -2582,7 +2624,13 @@ _do_session() {
     IFS=$'\t' read -r identity marker _ <<<"$row"
     if [[ -z "$identity" ]] ||
       { [[ "$marker" != 1 ]] && _resurrect_restore_expected; }; then
-      _do_session_with_startup_lock
+      # Next to the lock, in a folder that only this user can read.
+      created=$(_resurrect_startup_lock_base) || return 1
+      created="${created%/*}/created.$$"
+      _do_session_with_startup_lock "$created" || return
+      { IFS= read -r target_identity <"$created"; } 2>/dev/null || return 0
+      rm -f -- "$created"
+      _attach "$target_identity"
       return
     fi
   fi
@@ -2653,7 +2701,7 @@ _ds_completion_hosts() {
             # A hook word is an invalid bare attach address. A trailing
             # colon makes the host explicit without requiring a session.
             if [[ "$action" == session && -z "$session_kind" &&
-                  ( "$name" == init || "$name" == resurrect ) ]]; then
+                  ( "$name" == init || "$name" == resurrect || "$name" == agent-link ) ]]; then
                 printf '%s:\n' "$name"
                 continue
             fi
@@ -2686,7 +2734,7 @@ _ds_completion_target_mode() {
             -k|--kill) action=kill ;;
             -l|--list|--killall) action=inventory ;;
             --share|--unshare) action=share ;;
-            init|resurrect)
+            init|resurrect|agent-link)
                 if [[ "$action" == session && "$remote" == 0 && -z "$session_kind" ]]; then
                     action="$arg"
                 else
@@ -2778,7 +2826,7 @@ _ds_completion_candidates() {
     fi
     if [[ "$prefix" != -* && "$action" == session && "$mux" != herdr &&
           "$remote" == 0 && "$needs_remote" == 0 && -z "$session_kind" ]]; then
-        printf '%s\n' init resurrect
+        printf '%s\n' init resurrect agent-link
     fi
     # Once a host or session is supplied, don't substitute another target.
     [[ "$prefix" != -* && "$remote" != 1 && "$session_kind" != named ]] || return 0
@@ -3054,6 +3102,10 @@ INIT_EOF
         fi
         return
     fi
+    if [[ "${COMP_WORDS[1]:-}" == agent-link ]] && (( COMP_CWORD >= 2 )); then
+        (( COMP_CWORD > 2 )) || COMPREPLY=($(compgen -W "status path repair-login tmux-hooks" -- "$cur"))
+        return
+    fi
 
     _ds_completion_target_mode "${completed[@]:1}"
     if [[ "$action" == init ]]; then
@@ -3154,6 +3206,10 @@ INIT_EOF
         elif (( CURRENT == 4 )) && [[ "$prev" == save || "$prev" == restore ]]; then
             _files
         fi
+        return
+    fi
+    if [[ "${words[2]:-}" == agent-link ]] && (( CURRENT >= 3 )); then
+        (( CURRENT > 3 )) || compadd -- status path repair-login tmux-hooks
         return
     fi
 
@@ -3490,6 +3546,8 @@ if [[ -n "${DS_SOURCED:-}" ]]; then
   # shellcheck disable=SC2317
   return 0 2>/dev/null || exit 0
 fi
+_DS_STANDALONE=1
+_ds_tmux_exec=
 
 # A login shell exports this after a failed session (see _emit_init_login). A
 # server started from here must not hand it to its panes.

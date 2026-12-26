@@ -90,7 +90,8 @@ literals in brackets and quote the address, for example
 `ds 'user@[2001:db8::1]:dev'`.
 
 `HOST:` also means a host with no named session. Use it to attach to
-a host alias named `init` or `resurrect` without invoking the hook.
+a host alias named `init`, `resurrect`, or `agent-link` without invoking that
+command.
 Choose one operation per invocation.
 
 This replaces the old host marker and bare local session syntax. Update

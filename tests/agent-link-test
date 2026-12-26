@@ -216,6 +216,28 @@ _assert_eq "a lock left by a dead holder is recovered" "$A2" "$(_target)"
 _assert_true "stale lock recovery is quick" test $((SECONDS - start)) -le 3
 _assert_true "lock is released" test ! -e "$STATE/agent-link.lock"
 
+echo "=== Impossible lock ==="
+# A file where the state folder should be: nothing can be created in it.
+NOSTATE=$(_tmpdir)
+: >"$NOSTATE/ds"
+start=$SECONDS
+_assert_eq "an unusable state folder means no lock" "1" "$(
+  # shellcheck disable=SC2016 # The child shell expands these.
+  DS_SOURCED=1 XDG_STATE_HOME="$NOSTATE" bash -c '. "$0"; _agent_link_lock; echo $?' "$DS"
+)"
+_assert_true "an unusable state folder costs no wait" test $((SECONDS - start)) -le 2
+# Root can write to every folder.
+if [[ $(id -u) -ne 0 ]]; then
+  # As on a full disk: the lock appears, but its record cannot be written.
+  start=$SECONDS
+  # shellcheck disable=SC2016 # The child shell expands these.
+  _assert_eq "a lock without a record is given up at once" "1" "$(DS_SOURCED=1 bash -c '. "$0"
+    _mkdir_lock() { command mkdir -m 500 -- "${@: -1}"; }
+    _agent_link_lock; echo $?' "$DS")"
+  _assert_true "giving it up is quick" test $((SECONDS - start)) -le 2
+  _assert_true "and leaves no lock behind" test ! -e "$STATE/agent-link.lock"
+fi
+
 echo "=== Attach preparation ==="
 ln -sfn "$A2" "$LINK"
 rm -f "$STATE/agent-link.origin"
