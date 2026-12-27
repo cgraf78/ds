@@ -58,8 +58,12 @@ jobs:
       - name: Stage Eternal Terminal and the managed Herdr build
         shell: bash
         run: |
+          # GitHub at times refuses a runner for longer than a few seconds. Curl
+          # doubles its wait from one second, about two minutes in all; a missing
+          # file still fails at once.
           fetch() {
-            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$2" "$1"
+            curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 \
+              --retry 7 --retry-max-time 180 -o "$2" "$1"
           }
           # Extract the upstream Noble package without installing its service.
           et_package="$RUNNER_TEMP/et.deb"
