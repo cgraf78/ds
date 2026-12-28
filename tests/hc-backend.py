@@ -15,6 +15,8 @@ import time
 import unittest
 from pathlib import Path
 
+import clean_env  # noqa: F401
+
 DS = Path(__file__).resolve().parents[1] / "bin/ds"
 TOOLS = "/usr/bin:/bin"
 
@@ -103,6 +105,8 @@ class CoreBackend(unittest.TestCase):
             "DS_SHELL_NAME": "bash",
             "DS_AGENT_LINK": "off",
             "TERM": "xterm",
+            # Without it, a tmux that a stand-in misses is the server of whoever runs this.
+            "TMUX_TMPDIR": "/dev/null",
         }
         self.stub("hc", '#!/bin/sh\necho "$*" >>"$HOME/hc.log"\nexit 1\n')
         self.stub(

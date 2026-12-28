@@ -16,6 +16,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import clean_env  # noqa: F401
 from fixture_processes import protected, reap, stop, supervise
 from fixture_tools import tool_path
 
@@ -108,6 +109,7 @@ def environment(root, herdr, user):
         "USER": user,
         "SHELL": "/bin/bash",
         "ET_NO_TELEMETRY": "1",
+        "TMUX_TMPDIR": "/dev/null",
     }
     for key, subdir in {
         "HOME": "home",

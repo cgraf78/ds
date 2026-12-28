@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import clean_env  # noqa: F401
 import fixture_processes
 from fixture_processes import discard, protected, run, run_tests, stop
 
@@ -130,7 +131,12 @@ class Cleanup(unittest.TestCase):
                     "bash",
                     str(Path(__file__).with_name("test-helpers.sh")),
                 ],
-                env={"HOME": directory, "PATH": os.environ["PATH"], "TMPDIR": directory},
+                env={
+                    "HOME": directory,
+                    "PATH": os.environ["PATH"],
+                    "TMPDIR": directory,
+                    "TMUX_TMPDIR": "/dev/null",
+                },
             )
             self.assertEqual(rc, 143)
             self.assertFalse(Path((Path(directory) / "socket-dir").read_text().strip()).exists())

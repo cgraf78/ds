@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 
+import clean_env  # noqa: F401
 from fixture_processes import FixtureCase, discard, run, run_tests, stop_tmux
 
 DS = pathlib.Path(__file__).resolve().parents[1] / "bin" / "ds"
@@ -36,6 +37,7 @@ class NativeTargets(FixtureCase):
             "SHELL": shutil.which("bash"),
             "TERM": "xterm",
             "LANG": "C",
+            "TMUX_TMPDIR": "/dev/null",
             "PROBE_TMUX": TMUX,
             "PROBE_SOCKET": str(self.socket),
         }
@@ -51,7 +53,14 @@ fi
 if [ "${PROBE_RACE:-}" = restart ] || [ "${PROBE_RACE:-}" = setup-restart ]; then
   case "$PROBE_RACE: $* " in
     restart:*'kill-session -t '*|setup-restart:*'set-environment '*)
+      old=$(real_tmux display-message -p '#{pid}') || exit
       real_tmux kill-server || exit
+      # It still answers for a moment, and would take the new session with it.
+      tries=0
+      while [ "$((tries += 1))" -lt 100 ]; do
+        case $(ps -o stat= -p "$old") in '' | Z*) break ;; esac
+        sleep 0.02
+      done
       real_tmux new-session -d -s replacement 'exec cat' || exit
       ;;
   esac

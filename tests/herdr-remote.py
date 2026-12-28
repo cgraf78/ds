@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import clean_env  # noqa: F401
 from fixture_processes import FixtureCase, run_tests
 from fixture_tools import tool_path
 
