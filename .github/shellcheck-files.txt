@@ -20,4 +20,5 @@ program	tests/ds/setup.sh
 program	tests/ds/share.sh
 program	tests/ds/snapshots.sh
 program	tests/install-test
+program	tests/lib/clean-env.sh
 program	tests/test-helpers.sh

@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
+import clean_env  # noqa: F401
 from fixture_processes import FixtureCase, protected, run_tests
 
 E2E = runpy.run_path(str(Path(__file__).with_name("agent-link-e2e.py")))

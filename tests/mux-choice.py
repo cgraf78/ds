@@ -25,6 +25,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+import clean_env  # noqa: F401
 from fixture_processes import FixtureCase, discard, run, run_tests, stop_tmux
 
 TESTS = pathlib.Path(__file__).resolve().parent

@@ -101,15 +101,23 @@ Hook and background modes stay silent and exit 0.
 
 ## Test isolation
 
+- Each `*-test` file loads `tests/lib/clean-env.sh` as its first command. It
+  starts the suite once more with listed variables only, a `HOME` below which
+  nothing can exist, no live tmux or Herdr server and, on Linux, no way to
+  become root. A Python test imports `tests/clean_env.py` for the same. The
+  file comes from `test-start/` of cgraf78/actions by `consumer-ci/sync.sh`;
+  never edit the copy. A variable that the tests need belongs into
+  `tests/lib/clean-env.conf`. CI refuses a changed copy and a suite that does
+  not load it first.
 - `tests/ds/setup.sh` sets `HOME` to a temporary `TEST_HOME`, unsets
   `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, sources `bin/ds` with
   `DS_SOURCED=1`, and mocks `tmux` and `upterm`. Never depend on a live
   tmux or SSH setup. Keep shared fixtures in this file. Run the suites
   through `tests/ds-test` so they share the cleanup traps and process ledger.
 - `tests/ds/robustness.sh` starts a real tmux when tmux is on `PATH`. A
-  shim pins it to a unique `-L ds-test-robust-$$ -f /dev/null` server
-  with `TMUX` cleared and kills that server afterwards. New real-tmux
-  tests must do the same (or use `-S <tmpdir>/sock`), never the default.
+  shim pins it to a server with `-S <tmpdir>/sock -f /dev/null` and `TMUX`
+  cleared, and kills that server afterwards. New real-tmux tests must do
+  the same. The default server and `-L NAME` cannot start in a test.
 
 ## CI and generated files
 

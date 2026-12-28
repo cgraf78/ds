@@ -29,6 +29,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 
+import clean_env  # noqa: F401
 from fixture_processes import descendants, protected, reap, stop, stop_tmux, supervise, wait_closed
 from fixture_tools import tool_path
 
@@ -141,6 +142,7 @@ class Fixture:
             "LANG": "C.UTF-8",
             "TERM": "xterm-256color",
             "TMPDIR": str(self.root / "tmp"),
+            "TMUX_TMPDIR": "/dev/null",
         }
 
     def setup(self):
@@ -235,6 +237,9 @@ class Fixture:
         login.write_text(
             "#!/bin/sh\n"
             f"export HOME={self.home} TMPDIR={self.root / 'tmp'}\n"
+            # sshd passes nothing on. The files of a login shell can put another
+            # tmux before the stand-in, and it must not find a live server.
+            "export TMUX_TMPDIR=/dev/null\n"
             f"export PATH={shlex.quote(self.path)}\n"
             # sshd starts this with the account's own shell, whose login files may
             # choose Herdr as this machine's default.

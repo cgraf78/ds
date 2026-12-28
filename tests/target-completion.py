@@ -12,6 +12,7 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
+import clean_env  # noqa: F401
 from fixture_processes import FixtureCase, run_tests
 
 TESTS = Path(__file__).resolve().parent
@@ -91,6 +92,7 @@ class CompletionTest(FixtureCase):
             env = {
                 "PATH": os.pathsep.join(tool_dirs),
                 "HOME": temporary,
+                "TMUX_TMPDIR": "/dev/null",
                 "XDG_CONFIG_HOME": str(root / "config"),
                 "XDG_STATE_HOME": str(root / "state"),
                 "XDG_CACHE_HOME": str(root / "cache"),
