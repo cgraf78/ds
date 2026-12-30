@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 
 def state_root() -> Path:
@@ -132,12 +133,19 @@ def valid_name(name: str) -> bool:
     )
 
 
-def release_version(value: str) -> tuple[int, int, int] | None:
-    """Compare only the three numeric fields of official release versions."""
-    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", value)
+class ReleaseVersion(NamedTuple):
+    """Ordered upstream version and fork revision (zero for official releases)."""
+
+    base: tuple[int, int, int]
+    followcat_revision: int
+
+
+def release_version(value: str) -> ReleaseVersion | None:
+    """Recognize official releases and numbered releases of the followcat fork."""
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-followcat\.([1-9][0-9]*))?", value)
     if match:
-        major, minor, patch = map(int, match.groups())
-        return major, minor, patch
+        major, minor, patch = map(int, match.groups()[:3])
+        return ReleaseVersion((major, minor, patch), int(match[4] or 0))
     return None
 
 
@@ -146,7 +154,7 @@ def release_of(binary: Path) -> str:
     result = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10)
     prefix, _, version = result.stdout.strip().partition(" ")
     if result.returncode or prefix != "hc" or release_version(version) is None:
-        raise ValueError("expected an executable hc with a numeric release version")
+        raise ValueError("expected an executable hc with an official or followcat release version")
     return version
 
 
@@ -293,7 +301,12 @@ def start_replacement(binary: Path, state: Path, endpoint: Path) -> None:
 
 
 def restart_session(
-    state: Path, binary: Path, version: str, identity: tuple[int, int, int, int]
+    state: Path,
+    binary: Path,
+    version: str,
+    identity: tuple[int, int, int, int],
+    *,
+    switch_channel: bool = False,
 ) -> None:
     """Upgrade one named running Core only after authenticating its existing connection."""
     try:
@@ -305,11 +318,23 @@ def restart_session(
         previous = hello.get("version")
         current = release_version(previous) if isinstance(previous, str) else None
         desired = release_version(version)
-        if current is None or desired is None or current >= desired:
+        if current is None or desired is None:
+            return
+        different_channel = bool(current.followcat_revision) != bool(desired.followcat_revision)
+        # Order the full release within its channel. Switching channels can
+        # intentionally change the build without advancing the upstream version.
+        if different_channel and not switch_channel:
+            return
+        if not different_channel and current >= desired:
             return
         old_pid = check_status(connection, hello)
         if not managed_process(old_pid, binary):
             return
+        if different_channel and desired.base < current.base:
+            raise ValueError(
+                f"cannot switch Core channel from {previous} to {version}: "
+                "upstream version would decrease"
+            )
         if hello.get("generation") != 1 or "server.restart" not in hello.get("methods", ()):
             raise ValueError("Core does not advertise a supported restart protocol")
         core_id = hello["core"]["id"]
@@ -343,8 +368,8 @@ def restart_session(
     print(f"restarted Herdr Core session {state.name!r}: {previous} -> {version}")
 
 
-def restart_older(root: Path, requested: Path) -> int:
-    """Reconcile active local sessions with an already installed official release."""
+def restart_older(root: Path, requested: Path, *, switch_channel: bool = False) -> int:
+    """Reconcile active local sessions with an already installed release."""
     if not requested.is_absolute():
         raise ValueError("expected an absolute hc executable path")
     binary = requested.resolve(strict=True)
@@ -366,7 +391,7 @@ def restart_older(root: Path, requested: Path) -> int:
             endpoint = recorded_endpoint(state)
             if endpoint is None or not endpoint.exists():
                 continue
-            restart_session(state, binary, version, identity)
+            restart_session(state, binary, version, identity, switch_channel=switch_channel)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
             print(f"ds: cannot upgrade Core session {state.name!r}: {error}", file=sys.stderr)
             failed = True
@@ -379,7 +404,9 @@ def main() -> int:
     root = state_root()
     if action == "restart-older":
         try:
-            return restart_older(root, Path(args[0]))
+            if not args or args[1:] not in ([], ["--switch-channel"]):
+                raise ValueError("expected a Core executable and optional --switch-channel")
+            return restart_older(root, Path(args[0]), switch_channel=len(args) == 2)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"ds: cannot upgrade Core sessions: {error}", file=sys.stderr)
             return 1

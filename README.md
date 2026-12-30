@@ -181,16 +181,24 @@ kept terminals remain pending and can acquire new shells when the core starts.
 From a verified Core terminal an attach to its own session does nothing.
 Detach to open a different local Core session.
 
-After replacing a managed `hc` executable with a newer official release, run
+After replacing a managed `hc` executable with a newer release, run
 `ds --mux hc --restart-older /absolute/path/to/hc` on the session host.
 This checks running local named cores, gracefully restarts those running an
-older numeric release from that executable path, and verifies the replacement
-Core identity and version. Live terminal programs remain with their holders
-during the handoff. Current or newer releases, other installations, and stopped
-sessions are left alone. The command requires verifiable local process evidence
+older release in the same channel from that executable path, and verifies the
+replacement Core identity and version. Live terminal programs remain with
+their holders during the handoff. Current or newer releases, other installations,
+and stopped sessions are left alone. The command requires verifiable local process evidence
 on Linux or macOS, accepts no host or session target, and returns a nonzero
 status if a verified handoff fails. It is suitable for an installer that already
 owns the executable and release selection.
+
+The supported release channels are official `X.Y.Z` and `X.Y.Z-followcat.N`,
+whose numeric revision `N` is ordered within each upstream version. To
+intentionally migrate a managed installation between channels, append
+`--switch-channel`. The selected channel's installed version must have the
+same or a newer upstream version than the running Core. A channel switch
+to an older upstream version is refused. Equal and older releases in the
+same channel remain untouched, even with `--switch-channel`.
 
 `hc-remote` runs hc-tui directly against a named remote Core over its native SSH
 bridge. Install hc-tui on the caller and hc on the destination. This lets the

@@ -85,6 +85,7 @@ if ! CONF_DIR="$(_xdg_dir "${XDG_CONFIG_HOME:-}" .config ds XDG_CONFIG_HOME)"; t
 fi
 ACTION="session"
 HC_RESTART_BINARY=""
+HC_SWITCH_CHANNEL=0
 AGENT_LINK_ARGS=()
 SESSION=""
 # The multiplexer. Until _choose_mux ran, only an explicit --mux sets it; a
@@ -136,6 +137,7 @@ _usage() {
   echo "       ds -k [HOST:SESSION | :SESSION] stop a session (defaults to local current)"
   echo "       ds --killall [HOST]             kill all ds sessions"
   echo "       ds --mux hc --restart-older ABSOLUTE_BINARY  upgrade running local cores in place"
+  echo "         [--switch-channel]        also allow a switch of Core release channel"
   echo "       ds --share [:SESSION]           share a session (defaults to current)"
   echo "       ds --unshare [:SESSION]         stop sharing (defaults to current)"
   echo "       ds init <bash|zsh>            print shell integration snippet"
@@ -3684,6 +3686,10 @@ while [[ $# -gt 0 ]]; do
       HC_RESTART_BINARY="$2"
       shift 2
       ;;
+    --switch-channel)
+      HC_SWITCH_CHANNEL=1
+      shift
+      ;;
     --share)
       _select_action share || exit 1
       shift
@@ -3759,6 +3765,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$HC_SWITCH_CHANNEL" == 1 && -z "$HC_RESTART_BINARY" ]]; then
+  echo "ds: --switch-channel requires --restart-older" >&2
+  exit 1
+fi
+
 if [[ -n "$HC_RESTART_BINARY" ]]; then
   if [[ "$ACTION" != restart-older || "$MUX" != hc || "$ADDRESS_SEEN" == 1 ||
     "$TARGET_LITERAL" == 1 || -n "$CONNECT_OVERRIDE" || -n "$DS_SHARE_VIA" ||
@@ -3766,7 +3777,11 @@ if [[ -n "$HC_RESTART_BINARY" ]]; then
     echo "ds: --restart-older requires --mux hc and accepts no address, target, or other action" >&2
     exit 1
   fi
-  _hc_query restart-older "$HC_RESTART_BINARY"
+  if [[ "$HC_SWITCH_CHANNEL" == 1 ]]; then
+    _hc_query restart-older "$HC_RESTART_BINARY" --switch-channel
+  else
+    _hc_query restart-older "$HC_RESTART_BINARY"
+  fi
   exit $?
 fi
 
