@@ -18,6 +18,9 @@ ds \- create and attach to local or remote dev sessions
 .B --killall
 .RI [ host ]
 .br
+.B ds --mux hc --restart-older
+.I absolute-hc-path
+.br
 .B ds
 .B --share
 .RI [ :session ]
@@ -135,6 +138,15 @@ on the next start.
 .TP
 .B --killall
 Tmux only. Kill only sessions with a session-local ds ownership marker.
+.TP
+.BI --restart-older " absolute-hc-path"
+After installing a newer official hc release, gracefully restart local running
+cores from that executable path whose numeric release is older. The planned
+handoff preserves terminal programs with their holders. Current, newer, stopped
+and other-installation cores are skipped. Requires explicit
+.B --mux hc
+and verifiable local process evidence on Linux or macOS. Does not accept an
+address, target or another action.
 .TP
 .BI --target " name"
 Attach to an existing session or, with
