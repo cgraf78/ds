@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import pty
+import select
 import shutil
 import socket
 import struct
@@ -454,15 +455,30 @@ class CoreBackend(unittest.TestCase):
         self.assertEqual((env["HC_SESSION"], env["HC_SOCKET"]), ("active", str(old.endpoint)))
         self.assertTrue(all(selector not in env for selector in selectors))
 
+    def native_sleeper(self, binary: Path) -> subprocess.Popen:
+        """Use a copied native ELF, including on BusyBox and multicall systems."""
+        # `sleep` is not necessarily an ELF executable that works when
+        # renamed. Copy the running interpreter itself and give it its usual
+        # stdlib location, since the test's copy is outside its prefix.
+        shutil.copy2("/proc/self/exe", binary)
+        process = subprocess.Popen(
+            [binary, "-S", "-c", "import time; print('ready', flush=True); time.sleep(60)"],
+            env={**os.environ, "PYTHONHOME": f"{sys.base_prefix}:{sys.base_exec_prefix}"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait, timeout=10)
+        self.addCleanup(process.terminate)
+        ready, _, _ = select.select([process.stdout], [], [], 10)
+        self.assertTrue(ready, "copied native executable did not become ready")
+        self.assertEqual(process.stdout.readline(), b"ready\n")
+        return process
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux executable inode evidence")
     def test_managed_process_accepts_deleted_old_image_but_rejects_it_as_replacement(self):
         binary = self.bin / "managed"
-        shutil.copy2(shutil.which("sleep"), binary)
-        process = subprocess.Popen(
-            [binary, "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL
-        )
-        self.addCleanup(process.wait)
-        self.addCleanup(process.terminate)
+        process = self.native_sleeper(binary)
         self.assertTrue(hc_sessions.managed_process(process.pid, binary, installed=True))
         staged = self.bin / "staged"
         shutil.copy2(binary, staged)
@@ -474,13 +490,8 @@ class CoreBackend(unittest.TestCase):
     def test_managed_process_does_not_confuse_literal_deleted_suffix(self):
         binary = self.bin / "managed"
         other = self.bin / "managed (deleted)"
-        shutil.copy2(shutil.which("sleep"), binary)
-        shutil.copy2(binary, other)
-        process = subprocess.Popen(
-            [other, "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL
-        )
-        self.addCleanup(process.wait)
-        self.addCleanup(process.terminate)
+        process = self.native_sleeper(other)
+        shutil.copy2(other, binary)
         self.assertFalse(hc_sessions.managed_process(process.pid, binary))
 
     def test_darwin_deleted_image_uses_kernel_exec_path_for_old_core_only(self):
