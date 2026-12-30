@@ -275,18 +275,18 @@ class CoreBackend(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("tmux-only", result.stderr)
 
-    def maintenance_binary(self) -> Path:
+    def maintenance_binary(self, version="0.1.23") -> Path:
         """Supply a version-only CLI; any native start is unexpected by default."""
         self.stub(
             "hc",
-            '#!/bin/sh\n[ "$*" = --version ] && { echo "hc 0.1.23"; exit 0; }\n'
+            f'#!/bin/sh\n[ "$*" = --version ] && {{ echo "hc {version}"; exit 0; }}\n'
             'echo "$*" >>"$HOME/hc.log"\nexit 1\n',
         )
         return self.bin / "hc"
 
-    def restart_session(self, fixture: Core, binary: Path):
+    def restart_session(self, fixture: Core, binary: Path, version="0.1.23", **options):
         hc_sessions.restart_session(
-            fixture.state, binary, "0.1.23", hc_sessions.executable_identity(binary)
+            fixture.state, binary, version, hc_sessions.executable_identity(binary), **options
         )
 
     def test_restart_older_skips_current_ahead_forks_inactive_and_other_installations(self):
@@ -316,33 +316,134 @@ class CoreBackend(unittest.TestCase):
             ("--mux", "hc", "--restart-older", binary, ":active"),
             ("--mux", "hc", "--restart-older", binary, "--target", "active"),
             ("--mux", "hc", "--restart-older", binary, "-k"),
+            ("--switch-channel",),
+            ("--mux", "hc", "--switch-channel", "-k"),
+            ("--mux", "hc", "--switch-channel", "--restart-older", binary, "remote"),
         ):
             with self.subTest(args=args):
                 self.assertNotEqual(self.ds(*args).returncode, 0)
         self.assertEqual(core.methods, [])
 
-    def test_restart_older_verifies_same_connection_and_replacement(self):
-        old = self.core("active", version="0.1.9", pid=101)
-        binary = self.maintenance_binary()
+    def test_release_version_only_accepts_known_channels(self):
+        for version, key in (
+            ("0.1.23", ((0, 1, 23), 0)),
+            ("0.1.23-followcat.1", ((0, 1, 23), 1)),
+            ("2.10.100-followcat.10", ((2, 10, 100), 10)),
+        ):
+            with self.subTest(version=version):
+                self.assertEqual(hc_sessions.release_version(version), key)
+                self.assertEqual(hc_sessions.release_of(self.maintenance_binary(version)), version)
+        for malformed in (
+            "0.1.23-fork",
+            "0.1.23-followcat.0",
+            "0.1.23-followcat.01",
+            "0.1.23-followcat.-1",
+            "0.1.23-followcat.1-extra",
+            "0.1.23+followcat.1",
+            "0.1",
+            "v0.1.23",
+            "0.1.23.1",
+        ):
+            with self.subTest(malformed=malformed):
+                self.assertIsNone(hc_sessions.release_version(malformed))
+                with self.assertRaisesRegex(ValueError, "official or followcat release version"):
+                    hc_sessions.release_of(self.maintenance_binary(malformed))
+
+    def test_restart_older_skips_unchanged_older_or_unselected_channels(self):
+        for index, (current, desired, switch) in enumerate(
+            (
+                ("0.1.23", "0.1.23", True),
+                ("0.1.23", "0.1.22", True),
+                ("0.1.23-followcat.10", "0.1.23-followcat.10", False),
+                ("0.1.23-followcat.10", "0.1.23-followcat.2", True),
+                ("0.1.24-followcat.1", "0.1.23-followcat.10", False),
+                ("0.1.23", "0.1.23-followcat.1", False),
+                ("0.1.23", "0.1.24-followcat.1", False),
+                ("0.1.23-followcat.1", "0.1.23", False),
+                ("0.1.23-followcat.1", "0.1.24", False),
+                ("0.1.23-unknown.1", "0.1.24-followcat.1", True),
+            )
+        ):
+            with self.subTest(current=current, desired=desired, switch=switch):
+                old = self.core(f"skip-{index}", version=current)
+                binary = self.maintenance_binary(desired)
+                with patch.object(hc_sessions, "start_replacement") as start:
+                    self.restart_session(old, binary, desired, switch_channel=switch)
+                start.assert_not_called()
+                self.assertEqual(old.methods, ["hello"])
+
+    def test_switch_channel_refuses_older_upstream_on_managed_core(self):
+        for index, (current, desired) in enumerate(
+            (
+                ("0.1.24", "0.1.23-followcat.10"),
+                ("0.1.24-followcat.1", "0.1.23"),
+            )
+        ):
+            with self.subTest(current=current, desired=desired):
+                old = self.core(f"downgrade-{index}", version=current)
+                binary = self.maintenance_binary(desired)
+                with (
+                    patch.object(hc_sessions, "managed_process", return_value=True),
+                    patch.object(hc_sessions, "start_replacement") as start,
+                ):
+                    with self.assertRaisesRegex(ValueError, "upstream version would decrease"):
+                        self.restart_session(old, binary, desired, switch_channel=True)
+                start.assert_not_called()
+                self.assertEqual(old.methods, ["hello", "server.status"])
+
+    def test_switch_channel_only_checks_other_installation_without_restarting(self):
+        old = self.core("other", version="0.1.24")
+        binary = self.maintenance_binary("0.1.23-followcat.1")
+        result = self.ds("--mux", "hc", "--restart-older", str(binary))
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assertEqual(old.methods, ["hello"])
+        for options in (
+            ("--mux", "hc", "--restart-older", str(binary), "--switch-channel"),
+            ("--switch-channel", "--mux", "hc", "--restart-older", str(binary)),
+        ):
+            old.methods.clear()
+            result = self.ds(*options)
+            self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+            self.assertEqual(old.methods, ["hello", "server.status"])
+            self.assertFalse((self.home / "hc.log").exists())
+
+    def assert_restart(self, name, current, desired, switch):
+        old = self.core(name, version=current, pid=101)
+        binary = self.maintenance_binary(desired)
         replacement = []
 
         def start(path, state, endpoint):
             self.assertEqual((path, state, endpoint), (binary, old.state, old.endpoint))
             old.close()
             endpoint.unlink()
-            replacement.append(self.core("active", version="0.1.23", pid=102, reopen=True))
+            replacement.append(self.core(name, version=desired, pid=102, reopen=True))
 
         with (
             patch.object(hc_sessions, "peer_pid", side_effect=[101, 102]),
             patch.object(hc_sessions, "managed_process", return_value=True) as managed,
             patch.object(hc_sessions, "start_replacement", side_effect=start),
         ):
-            self.restart_session(old, binary)
+            self.restart_session(old, binary, desired, switch_channel=switch)
         self.assertEqual(old.methods, ["hello", "server.status", "server.restart"])
         self.assertEqual(replacement[0].methods, ["hello", "server.status"])
         self.assertEqual(managed.call_args_list[0].args, (101, binary))
         self.assertEqual(managed.call_args_list[1].args, (102, binary))
         self.assertEqual(managed.call_args_list[1].kwargs, {"installed": True})
+
+    def test_restart_older_verifies_same_connection_and_replacement(self):
+        for index, (current, desired, switch) in enumerate(
+            (
+                ("0.1.9", "0.1.23", False),
+                ("0.1.23-followcat.2", "0.1.23-followcat.10", False),
+                ("0.1.23-followcat.10", "0.1.24-followcat.1", False),
+                ("0.1.23", "0.1.23-followcat.1", True),
+                ("0.1.23", "0.1.24-followcat.1", True),
+                ("0.1.23-followcat.1", "0.1.23", True),
+                ("0.1.23-followcat.10", "0.1.24", True),
+            )
+        ):
+            with self.subTest(current=current, desired=desired, switch=switch):
+                self.assert_restart(f"active-{index}", current, desired, switch)
 
     def test_restart_older_refuses_claimed_pid_mismatch(self):
         old = self.core("active", pid=os.getpid() + 1)
