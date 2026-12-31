@@ -84,8 +84,6 @@ if ! CONF_DIR="$(_xdg_dir "${XDG_CONFIG_HOME:-}" .config ds XDG_CONFIG_HOME)"; t
   exit 1
 fi
 ACTION="session"
-HC_RESTART_BINARY=""
-HC_SWITCH_CHANNEL=0
 AGENT_LINK_ARGS=()
 SESSION=""
 # The multiplexer. Until _choose_mux ran, only an explicit --mux sets it; a
@@ -132,13 +130,11 @@ _DS_TMUX_SESSION_FORMAT+=$'#{session_windows} windows (#{?session_attached,attac
 _DS_HANDOFF_TTL_MINUTES=5
 
 _usage() {
-  printf '%-7s%-43s  %s\n' \
+  printf '%-7s%-31s  %s\n' \
     "Usage:" "ds [HOST[:SESSION] | :SESSION]" "create or attach to a session" \
     "" "ds -l [HOST]" "list sessions for the selected multiplexer" \
     "" "ds -k [HOST:SESSION | :SESSION]" "stop a session (defaults to local current)" \
     "" "ds --killall [HOST]" "kill all ds sessions" \
-    "" "ds --mux hc --restart-older ABSOLUTE_BINARY" "upgrade running local cores in place" \
-    "" "  [--switch-channel]" "also allow a switch of Core release channel" \
     "" "ds --share [:SESSION]" "share a session (defaults to current)" \
     "" "ds --unshare [:SESSION]" "stop sharing (defaults to current)" \
     "" "ds init <bash|zsh>" "print shell integration snippet" \
@@ -3680,19 +3676,6 @@ while [[ $# -gt 0 ]]; do
       SESSION="$2"
       shift 2
       ;;
-    --restart-older)
-      _select_action restart-older || exit 1
-      if [[ "${2:-}" != /* ]]; then
-        echo "ds: --restart-older requires an absolute hc executable path" >&2
-        exit 1
-      fi
-      HC_RESTART_BINARY="$2"
-      shift 2
-      ;;
-    --switch-channel)
-      HC_SWITCH_CHANNEL=1
-      shift
-      ;;
     --share)
       _select_action share || exit 1
       shift
@@ -3767,26 +3750,6 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
-
-if [[ "$HC_SWITCH_CHANNEL" == 1 && -z "$HC_RESTART_BINARY" ]]; then
-  echo "ds: --switch-channel requires --restart-older" >&2
-  exit 1
-fi
-
-if [[ -n "$HC_RESTART_BINARY" ]]; then
-  if [[ "$ACTION" != restart-older || "$MUX" != hc || "$ADDRESS_SEEN" == 1 ||
-    "$TARGET_LITERAL" == 1 || -n "$CONNECT_OVERRIDE" || -n "$DS_SHARE_VIA" ||
-    ${#FORWARDS[@]} -gt 0 || ${#R_FORWARDS[@]} -gt 0 ]]; then
-    echo "ds: --restart-older requires --mux hc and accepts no address, target, or other action" >&2
-    exit 1
-  fi
-  if [[ "$HC_SWITCH_CHANNEL" == 1 ]]; then
-    _hc_query restart-older "$HC_RESTART_BINARY" --switch-channel
-  else
-    _hc_query restart-older "$HC_RESTART_BINARY"
-  fi
-  exit $?
-fi
 
 if [[ "$ACTION" == agent-link ]]; then
   _do_agent_link "${AGENT_LINK_ARGS[@]}"

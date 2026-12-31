@@ -181,30 +181,6 @@ kept terminals remain pending and can acquire new shells when the core starts.
 From a verified Core terminal an attach to its own session does nothing.
 Detach to open a different local Core session.
 
-After replacing a managed `hc` executable with a newer release, run
-`ds --mux hc --restart-older /absolute/path/to/hc` on the session host.
-This checks running local named cores, gracefully restarts those running an
-older release in the same channel from that executable path, and verifies the
-replacement Core identity and version. Live terminal programs remain with
-their holders during the handoff. Current or newer releases, other installations,
-and stopped sessions are left alone. The command requires verifiable local process evidence
-on Linux or macOS, accepts no host or session target, and returns a nonzero
-status if a verified handoff fails. It is suitable for an installer that already
-owns the executable and release selection.
-
-The supported release channels are official `X.Y.Z`, Followcat
-`X.Y.Z-followcat.N` or `X.Y.Z+followcat.N`, and independently published
-`X.Y.Z+followcat.N.local`. Followcat revisions are ordered numerically within
-each upstream version. A legacy suffix can migrate to build metadata at the
-same revision. To intentionally migrate a managed installation between
-channels, append `--switch-channel`. The selected release must have the same
-or a newer upstream version than the running Core. A switch between the two
-fork channels must also retain or advance the revision at the same upstream
-version. Equal and older releases in the same channel remain untouched, even
-with `--switch-channel`, apart from the legacy-to-metadata migration. A build
-with metadata cannot return to the legacy suffix without increasing the
-upstream version.
-
 `hc-remote` runs hc-tui directly against a named remote Core over its native SSH
 bridge. Install hc-tui on the caller and hc on the destination. This lets the
 local client own the clipboard, images and browser actions. It uses the SSH
