@@ -142,10 +142,14 @@ class ReleaseVersion(NamedTuple):
 
 def release_version(value: str) -> ReleaseVersion | None:
     """Recognize official releases and numbered releases of the followcat fork."""
-    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-followcat\.([1-9][0-9]*))?", value)
+    match = re.fullmatch(
+        r"([0-9]+)\.([0-9]+)\.([0-9]+)"
+        r"(?:-followcat\.([1-9][0-9]*)|\+followcat\.([1-9][0-9]*)(?:\.local)?)?",
+        value,
+    )
     if match:
         major, minor, patch = map(int, match.groups()[:3])
-        return ReleaseVersion((major, minor, patch), int(match[4] or 0))
+        return ReleaseVersion((major, minor, patch), int(match[4] or match[5] or 0))
     return None
 
 
@@ -320,12 +324,24 @@ def restart_session(
         desired = release_version(version)
         if current is None or desired is None:
             return
-        different_channel = bool(current.followcat_revision) != bool(desired.followcat_revision)
-        # Order the full release within its channel. Switching channels can
-        # intentionally change the build without advancing the upstream version.
+        current_is_fork = bool(current.followcat_revision)
+        desired_is_fork = bool(desired.followcat_revision)
+        different_channel = current_is_fork != desired_is_fork or previous.endswith(
+            ".local"
+        ) != version.endswith(".local")
+        metadata_upgrade = "-followcat." in previous and "+followcat." in version
+        metadata_downgrade = (
+            current.base == desired.base and "+followcat." in previous and "-followcat." in version
+        )
+        # Treat the legacy and metadata spellings as one upstream fork channel.
+        # The .local metadata marker identifies an independently published build.
+        # At an equal revision only the move to metadata is an in-channel upgrade.
+        # Preserve stable SemVer precedence until the upstream version advances.
         if different_channel and not switch_channel:
             return
-        if not different_channel and current >= desired:
+        if not different_channel and (
+            current > desired or metadata_downgrade or (current == desired and not metadata_upgrade)
+        ):
             return
         old_pid = check_status(connection, hello)
         if not managed_process(old_pid, binary):
@@ -335,6 +351,17 @@ def restart_session(
                 f"cannot switch Core channel from {previous} to {version}: "
                 "upstream version would decrease"
             )
+        if different_channel and current_is_fork and desired_is_fork:
+            if desired < current:
+                raise ValueError(
+                    f"cannot switch Core channel from {previous} to {version}: "
+                    "fork revision would decrease"
+                )
+            if metadata_downgrade:
+                raise ValueError(
+                    f"cannot switch Core channel from {previous} to {version}: "
+                    "fork version format would regress"
+                )
         if hello.get("generation") != 1 or "server.restart" not in hello.get("methods", ()):
             raise ValueError("Core does not advertise a supported restart protocol")
         core_id = hello["core"]["id"]

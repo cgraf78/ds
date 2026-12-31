@@ -329,6 +329,8 @@ class CoreBackend(unittest.TestCase):
             ("0.1.23", ((0, 1, 23), 0)),
             ("0.1.23-followcat.1", ((0, 1, 23), 1)),
             ("2.10.100-followcat.10", ((2, 10, 100), 10)),
+            ("0.1.23+followcat.2", ((0, 1, 23), 2)),
+            ("2.10.100+followcat.10.local", ((2, 10, 100), 10)),
         ):
             with self.subTest(version=version):
                 self.assertEqual(hc_sessions.release_version(version), key)
@@ -339,7 +341,15 @@ class CoreBackend(unittest.TestCase):
             "0.1.23-followcat.01",
             "0.1.23-followcat.-1",
             "0.1.23-followcat.1-extra",
-            "0.1.23+followcat.1",
+            "0.1.23+followcat.0",
+            "0.1.23+followcat.01",
+            "0.1.23+followcat.1-extra",
+            "0.1.23+followcat.1.local.extra",
+            "0.1.23+followcat.1.other",
+            "0.1.23-followcat.1.local",
+            "0.1.23+followcat.0.local",
+            "0.1.23+followcat.01.local",
+            "0.1.23+local",
             "0.1",
             "v0.1.23",
             "0.1.23.1",
@@ -362,6 +372,19 @@ class CoreBackend(unittest.TestCase):
                 ("0.1.23-followcat.1", "0.1.23", False),
                 ("0.1.23-followcat.1", "0.1.24", False),
                 ("0.1.23-unknown.1", "0.1.24-followcat.1", True),
+                ("0.1.23+followcat.2", "0.1.23-followcat.2", True),
+                ("0.1.23+followcat.2", "0.1.23-followcat.10", False),
+                ("0.1.23+followcat.2", "0.1.23+followcat.2", True),
+                ("0.1.23+followcat.2.local", "0.1.23+followcat.2.local", True),
+                ("0.1.23+followcat.10.local", "0.1.23+followcat.2.local", True),
+                ("0.1.24+followcat.1.local", "0.1.23+followcat.10.local", True),
+                ("0.1.23+followcat.10", "0.1.23+followcat.2", True),
+                ("0.1.23-followcat.2", "0.1.23+followcat.1", True),
+                ("0.1.23+followcat.2.local", "0.1.23+followcat.2", False),
+                ("0.1.23+followcat.2", "0.1.23+followcat.2.local", False),
+                ("0.1.23-followcat.2", "0.1.24+followcat.1.local", False),
+                ("0.1.23+followcat.2.local", "0.1.24", False),
+                ("0.1.23", "0.1.24+followcat.1.local", False),
             )
         ):
             with self.subTest(current=current, desired=desired, switch=switch):
@@ -377,6 +400,8 @@ class CoreBackend(unittest.TestCase):
             (
                 ("0.1.24", "0.1.23-followcat.10"),
                 ("0.1.24-followcat.1", "0.1.23"),
+                ("0.1.24+followcat.1.local", "0.1.23+followcat.10"),
+                ("0.1.24+followcat.1", "0.1.23+followcat.10.local"),
             )
         ):
             with self.subTest(current=current, desired=desired):
@@ -387,6 +412,40 @@ class CoreBackend(unittest.TestCase):
                     patch.object(hc_sessions, "start_replacement") as start,
                 ):
                     with self.assertRaisesRegex(ValueError, "upstream version would decrease"):
+                        self.restart_session(old, binary, desired, switch_channel=True)
+                start.assert_not_called()
+                self.assertEqual(old.methods, ["hello", "server.status"])
+
+    def test_switch_fork_channel_refuses_lower_revision_at_equal_base(self):
+        for index, (current, desired) in enumerate(
+            (
+                ("0.1.23+followcat.10.local", "0.1.23+followcat.2"),
+                ("0.1.23-followcat.10", "0.1.23+followcat.2.local"),
+            )
+        ):
+            with self.subTest(current=current, desired=desired):
+                old = self.core(f"fork-downgrade-{index}", version=current)
+                binary = self.maintenance_binary(desired)
+                with (
+                    patch.object(hc_sessions, "managed_process", return_value=True),
+                    patch.object(hc_sessions, "start_replacement") as start,
+                ):
+                    with self.assertRaisesRegex(ValueError, "fork revision would decrease"):
+                        self.restart_session(old, binary, desired, switch_channel=True)
+                start.assert_not_called()
+                self.assertEqual(old.methods, ["hello", "server.status"])
+
+    def test_switch_fork_channel_refuses_losing_metadata_at_equal_base(self):
+        for revision in (2, 10):
+            desired = f"0.1.23-followcat.{revision}"
+            with self.subTest(desired=desired):
+                old = self.core(f"legacy-downgrade-{revision}", version="0.1.23+followcat.2.local")
+                binary = self.maintenance_binary(desired)
+                with (
+                    patch.object(hc_sessions, "managed_process", return_value=True),
+                    patch.object(hc_sessions, "start_replacement") as start,
+                ):
+                    with self.assertRaisesRegex(ValueError, "fork version format would regress"):
                         self.restart_session(old, binary, desired, switch_channel=True)
                 start.assert_not_called()
                 self.assertEqual(old.methods, ["hello", "server.status"])
@@ -440,6 +499,21 @@ class CoreBackend(unittest.TestCase):
                 ("0.1.23", "0.1.24-followcat.1", True),
                 ("0.1.23-followcat.1", "0.1.23", True),
                 ("0.1.23-followcat.10", "0.1.24", True),
+                ("0.1.23-followcat.2", "0.1.23+followcat.2", False),
+                ("0.1.23-followcat.2", "0.1.23+followcat.10", False),
+                ("0.1.23+followcat.2", "0.1.23+followcat.10", False),
+                ("0.1.23+followcat.2", "0.1.24-followcat.1", False),
+                ("0.1.23+followcat.10.local", "0.1.24+followcat.1.local", False),
+                ("0.1.23+followcat.2.local", "0.1.23+followcat.10.local", False),
+                ("0.1.23-followcat.2", "0.1.23+followcat.2.local", True),
+                ("0.1.23+followcat.2", "0.1.23+followcat.2.local", True),
+                ("0.1.23+followcat.2.local", "0.1.23+followcat.2", True),
+                ("0.1.23+followcat.2.local", "0.1.23+followcat.10", True),
+                ("0.1.23+followcat.2", "0.1.23+followcat.10.local", True),
+                ("0.1.23+followcat.10.local", "0.1.24+followcat.1", True),
+                ("0.1.23+followcat.10.local", "0.1.24-followcat.1", True),
+                ("0.1.23", "0.1.23+followcat.2.local", True),
+                ("0.1.23+followcat.2.local", "0.1.23", True),
             )
         ):
             with self.subTest(current=current, desired=desired, switch=switch):

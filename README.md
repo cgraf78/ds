@@ -192,13 +192,18 @@ on Linux or macOS, accepts no host or session target, and returns a nonzero
 status if a verified handoff fails. It is suitable for an installer that already
 owns the executable and release selection.
 
-The supported release channels are official `X.Y.Z` and `X.Y.Z-followcat.N`,
-whose numeric revision `N` is ordered within each upstream version. To
-intentionally migrate a managed installation between channels, append
-`--switch-channel`. The selected channel's installed version must have the
-same or a newer upstream version than the running Core. A channel switch
-to an older upstream version is refused. Equal and older releases in the
-same channel remain untouched, even with `--switch-channel`.
+The supported release channels are official `X.Y.Z`, Followcat
+`X.Y.Z-followcat.N` or `X.Y.Z+followcat.N`, and independently published
+`X.Y.Z+followcat.N.local`. Followcat revisions are ordered numerically within
+each upstream version. A legacy suffix can migrate to build metadata at the
+same revision. To intentionally migrate a managed installation between
+channels, append `--switch-channel`. The selected release must have the same
+or a newer upstream version than the running Core. A switch between the two
+fork channels must also retain or advance the revision at the same upstream
+version. Equal and older releases in the same channel remain untouched, even
+with `--switch-channel`, apart from the legacy-to-metadata migration. A build
+with metadata cannot return to the legacy suffix without increasing the
+upstream version.
 
 `hc-remote` runs hc-tui directly against a named remote Core over its native SSH
 bridge. Install hc-tui on the caller and hc on the destination. This lets the
