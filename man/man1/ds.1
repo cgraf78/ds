@@ -152,10 +152,15 @@ address, target or another action.
 .B --switch-channel
 With
 .BR --restart-older ,
-also allow migration between official X.Y.Z and X.Y.Z-followcat.N releases
-when the installed upstream version equals or exceeds the running upstream
-version. Followcat revisions are ordered numerically within an upstream
-version. Equal or older releases in the same channel are still skipped.
+also allow migration between official X.Y.Z, Followcat X.Y.Z-followcat.N
+or X.Y.Z+followcat.N, and independently published X.Y.Z+followcat.N.local
+releases when the installed upstream version equals or exceeds the running
+upstream version. Switches between the two fork channels cannot lower the
+revision at the same upstream version. A build with metadata cannot return to
+the legacy suffix without increasing the upstream version.
+Followcat revisions are ordered numerically within an upstream
+version. Equal or older releases in the same channel are still skipped,
+except that a legacy suffix can migrate to build metadata at the same revision.
 Other actions do not accept this option.
 .TP
 .BI --target " name"
