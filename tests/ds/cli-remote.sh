@@ -19,6 +19,27 @@ _assert_contains "usage shows --unshare" "--unshare" "$result"
 _assert_not_contains "usage hides the retired resurrect word" "resurrect" "$result"
 _assert_not_contains "usage has no profiles left" "profile" "$result"
 
+# Each table in the help uses a common description column, independent of
+# command length. Remove only the leading label and indentation before
+# locating the separator, so the optional flag continuation aligns too.
+usage_alignment_rc=0
+awk '
+  /^Usage: / { section = "usage"; prefix = 7 }
+  /^Options:$/ { section = "options"; prefix = 2; next }
+  /^Examples:$/ { section = "examples"; prefix = 2; next }
+  /^$/ { section = ""; next }
+  section != "" {
+    label = substr($0, prefix + 1)
+    sub(/^ +/, "", label)
+    if (!match(label, /  +[^ ]/)) exit 1
+    column = length($0) - length(label) + RSTART + RLENGTH - 1
+    if (columns[section] && columns[section] != column) exit 1
+    columns[section] = column
+  }
+  END { if (!columns["usage"] || !columns["options"] || !columns["examples"]) exit 1 }
+' <<<"$result" || usage_alignment_rc=$?
+_assert_exit "usage aligns each table's descriptions" 0 "$usage_alignment_rc"
+
 # ---------------------------------------------------------------------------
 # Tests: Argument parsing (via subprocess)
 # ---------------------------------------------------------------------------
@@ -46,6 +67,10 @@ export MOCK_DS_MANAGED=""
 # --help flag → usage
 result=$("$SCRIPT_DIR/../bin/ds" -h 2>&1)
 _assert_contains "ds -h: shows usage" "HOST[:SESSION]" "$result"
+help_rc=0
+long_help=$("$SCRIPT_DIR/../bin/ds" --help 2>&1) || help_rc=$?
+_assert_exit "ds --help: succeeds" 0 "$help_rc"
+_assert_eq "ds --help: matches -h" "$result" "$long_help"
 
 # Invalid flag → error + usage
 result=$("$SCRIPT_DIR/../bin/ds" --invalid 2>&1 || true)
