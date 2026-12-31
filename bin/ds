@@ -132,25 +132,27 @@ _DS_TMUX_SESSION_FORMAT+=$'#{session_windows} windows (#{?session_attached,attac
 _DS_HANDOFF_TTL_MINUTES=5
 
 _usage() {
-  echo "Usage: ds [HOST[:SESSION] | :SESSION]  create or attach to a session"
-  echo "       ds -l [HOST]                    list sessions for the selected multiplexer"
-  echo "       ds -k [HOST:SESSION | :SESSION] stop a session (defaults to local current)"
-  echo "       ds --killall [HOST]             kill all ds sessions"
-  echo "       ds --mux hc --restart-older ABSOLUTE_BINARY  upgrade running local cores in place"
-  echo "         [--switch-channel]        also allow a switch of Core release channel"
-  echo "       ds --share [:SESSION]           share a session (defaults to current)"
-  echo "       ds --unshare [:SESSION]         stop sharing (defaults to current)"
-  echo "       ds init <bash|zsh>            print shell integration snippet"
-  echo "       ds agent-link status          show the SSH agent link (see the manual)"
+  printf '%-7s%-43s  %s\n' \
+    "Usage:" "ds [HOST[:SESSION] | :SESSION]" "create or attach to a session" \
+    "" "ds -l [HOST]" "list sessions for the selected multiplexer" \
+    "" "ds -k [HOST:SESSION | :SESSION]" "stop a session (defaults to local current)" \
+    "" "ds --killall [HOST]" "kill all ds sessions" \
+    "" "ds --mux hc --restart-older ABSOLUTE_BINARY" "upgrade running local cores in place" \
+    "" "  [--switch-channel]" "also allow a switch of Core release channel" \
+    "" "ds --share [:SESSION]" "share a session (defaults to current)" \
+    "" "ds --unshare [:SESSION]" "stop sharing (defaults to current)" \
+    "" "ds init <bash|zsh>" "print shell integration snippet" \
+    "" "ds agent-link status" "show the SSH agent link (see the manual)"
   echo ""
   echo "Options:"
-  echo "  --mux tmux|herdr|hc   select a multiplexer (see below)"
-  echo "  -c, --connect METHOD   override connect method (ssh, autossh, et, ...)"
-  echo "  -L, --forward LOCAL:REMOTE   forward local port to remote (repeatable, ssh -L shorthand)"
-  echo "  -R, --reverse REMOTE:LOCAL   forward remote port to local (repeatable, ssh -R shorthand)"
-  echo "  --share-via BACKEND    share backend to use (e.g. upterm)"
-  echo "  --target NAME         attach to or kill an existing session by literal name (optional HOST)"
-  echo "  --no-attach            prepare session without attaching"
+  printf '  %-26s  %s\n' \
+    "--mux tmux|herdr|hc" "select a multiplexer (see below)" \
+    "-c, --connect METHOD" "override connect method (ssh, autossh, et, ...)" \
+    "-L, --forward LOCAL:REMOTE" "forward local port to remote (repeatable, ssh -L shorthand)" \
+    "-R, --reverse REMOTE:LOCAL" "forward remote port to local (repeatable, ssh -R shorthand)" \
+    "--share-via BACKEND" "share backend to use (e.g. upterm)" \
+    "--target NAME" "attach to or kill an existing session by literal name (optional HOST)" \
+    "--no-attach" "prepare session without attaching"
   echo ""
   echo "The default session is 'ds'. Any other name opens a session of that name."
   echo "Session names in addresses use letters, digits, dash and underscore, and cannot start with a dash."
@@ -169,16 +171,17 @@ _usage() {
   echo "Bulk kill and sharing are tmux-only."
   echo ""
   echo "Examples:"
-  echo "  ds                     start or attach to default 'ds' session"
-  echo "  ds :dev                start or attach to local session 'dev'"
-  echo "  ds nas                 default session on remote host 'nas'"
-  echo "  ds nas:dev             'dev' session on remote host"
-  echo "  ds nas:dev -c et       remote session via Eternal Terminal"
-  echo "  ds --mux herdr nas:dev -c ssh   native Herdr session 'dev' over SSH"
-  echo "  ds --mux herdr nas:dev -c et    native Herdr session 'dev' over ET"
-  echo "  ds --mux hc nas:dev -c et       Herdr Core session 'dev' via hc-tui over ET"
-  echo "  ds --mux herdr nas -c herdr-remote   local Herdr client for the remote session"
-  echo "  ds -l nas              list sessions on remote host"
+  printf '  %-34s  %s\n' \
+    "ds" "start or attach to default 'ds' session" \
+    "ds :dev" "start or attach to local session 'dev'" \
+    "ds nas" "default session on remote host 'nas'" \
+    "ds nas:dev" "'dev' session on remote host" \
+    "ds nas:dev -c et" "remote session via Eternal Terminal" \
+    "ds --mux herdr nas:dev -c ssh" "native Herdr session 'dev' over SSH" \
+    "ds --mux herdr nas:dev -c et" "native Herdr session 'dev' over ET" \
+    "ds --mux hc nas:dev -c et" "Herdr Core session 'dev' via hc-tui over ET" \
+    "ds --mux herdr nas -c herdr-remote" "local Herdr client for the remote session" \
+    "ds -l nas" "list sessions on remote host"
 }
 
 # --- Shell selection ---
